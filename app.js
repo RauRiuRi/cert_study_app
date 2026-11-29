@@ -1,0 +1,1289 @@
+/* 자격증 7종 학습 PWA — 앱 로직 */
+(function () {
+  'use strict';
+
+  var DATA = window.__DATA__;
+  var CERTS = {}, ORDER = [], QIDX = {};
+  DATA.certs.forEach(function (c) {
+    CERTS[c.id] = c; ORDER.push(c.id);
+    var m = {}; c.questions.forEach(function (q) { m[q.id] = q; });
+    QIDX[c.id] = m;
+  });
+
+  var CIRC = ['①', '②', '③', '④', '⑤'];
+  var ICON_OF = { vb: 'chart', ch: 'monitor', yd: 'box', fund: 'wallet', fx: 'globe', sec: 'trend', fp: 'bank' };
+  var KEY = 'certstudy.pwa.v1';
+
+  /* ---------------------------------------------------------------- 상태 */
+  function defaultSettings() {
+    return { theme: 'auto', aiModel: 'gemini-2.5-flash', aiOnWrong: true };
+  }
+  function blank() {
+    return { v: 2, prog: {}, wrong: {}, history: [], ui: { tab: {} }, session: null, settings: defaultSettings(), goal: {} };
+  }
+  function load() {
+    try {
+      var raw = localStorage.getItem(KEY);
+      if (!raw) return blank();
+      var s = JSON.parse(raw);
+      if (!s || typeof s !== 'object') return blank();
+      var b = blank();
+      b.prog = s.prog || {}; b.wrong = s.wrong || {}; b.history = s.history || [];
+      b.ui = s.ui || { tab: {} }; if (!b.ui.tab) b.ui.tab = {};
+      b.session = s.session || null;
+      b.settings = Object.assign(defaultSettings(), s.settings || {});
+      b.goal = s.goal || {};
+      return b;
+    } catch (e) { return blank(); }
+  }
+  var STORAGE_OK = (function () {
+    try { localStorage.setItem('__probe', '1'); localStorage.removeItem('__probe'); return true; }
+    catch (e) { return false; }
+  })();
+  var S = load();
+  var UI = { q: '', round: {}, mode: 'practice', timer: true };
+  var V = { name: 'home' };
+  var RESULT = null;
+  var AIQ = null;          /* 현재 화면에 띄운 AI 변형 문항 */
+  var tickT = null;
+
+  function save() {
+    try {
+      if (S.session) S.session.elapsed = elapsedSec(S.session);
+      localStorage.setItem(KEY, JSON.stringify(S));
+    } catch (e) { /* 저장 불가(사생활 보호 모드 등) */ }
+  }
+  function now() { return Date.now(); }
+  function getProg(id) { if (!S.prog[id]) S.prog[id] = { seen: {} }; if (!S.prog[id].seen) S.prog[id].seen = {}; return S.prog[id]; }
+  function getWrong(id) { if (!S.wrong[id]) S.wrong[id] = {}; return S.wrong[id]; }
+  function markSeen(cert, qid, ok) {
+    var p = getProg(cert), r = p.seen[qid] || { n: 0, c: 0 };
+    r.n++; if (ok) r.c++; r.t = now(); p.seen[qid] = r;
+  }
+  function addWrong(cert, qid) {
+    var w = getWrong(cert), e = w[qid] || { n: 0, t: 0 };
+    e.n++; e.t = now(); w[qid] = e;
+  }
+  function dropWrong(cert, qid) { var w = getWrong(cert); if (w[qid]) { delete w[qid]; save(); } }
+  function isWrong(cert, qid) { return !!getWrong(cert)[qid]; }
+
+  function stat(id) {
+    var c = CERTS[id], seen = getProg(id).seen, total = c.questions.length;
+    var answered = Object.keys(seen).length, last = null;
+    for (var i = 0; i < S.history.length; i++) { if (S.history[i].cert === id) { last = S.history[i]; break; } }
+    return {
+      answered: answered, total: total, pct: total ? Math.round(answered / total * 100) : 0,
+      last: last, wrong: Object.keys(getWrong(id)).length
+    };
+  }
+
+  /* 자격가점 5.0점: 지게차 0.5 + 7과목 4.5 */
+  function goalScore() {
+    var p = 0.5;
+    ORDER.forEach(function (id) { if (S.goal[id]) p += CERTS[id].points; });
+    return Math.round(p * 10) / 10;
+  }
+  function goalCheckedCount() { return ORDER.filter(function (id) { return !!S.goal[id]; }).length; }
+
+  /* ---------------------------------------------------------------- 유틸 */
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function fmtDate(ts) {
+    var d = new Date(ts);
+    return (d.getMonth() + 1) + '.' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+  function fmtSec(s) {
+    s = Math.max(0, Math.round(s));
+    var m = Math.floor(s / 60), r = s % 60;
+    if (m >= 60) return Math.floor(m / 60) + ':' + pad(m % 60) + ':' + pad(r);
+    return m + ':' + pad(r);
+  }
+  function fmtDur(s) {
+    s = Math.round(s); var m = Math.floor(s / 60);
+    if (m < 1) return s + '초';
+    if (m >= 60) return Math.floor(m / 60) + '시간 ' + (m % 60) + '분';
+    return m + '분 ' + (s % 60) + '초';
+  }
+  function shuffle(a) {
+    a = a.slice();
+    for (var i = a.length - 1; i > 0; i--) {
+      var j = Math.floor(Math.random() * (i + 1)); var t = a[i]; a[i] = a[j]; a[j] = t;
+    }
+    return a;
+  }
+  function today() {
+    var d = new Date();
+    return d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate());
+  }
+
+  var ICONS = {
+    'chevron-left': '<path d="M15 18l-6-6 6-6"/>',
+    'chevron-right': '<path d="M9 18l6-6-6-6"/>',
+    'chevron-down': '<path d="M6 9l6 6 6-6"/>',
+    'x': '<path d="M18 6L6 18M6 6l12 12"/>',
+    'search': '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/>',
+    'clock': '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+    'check': '<path d="M20 6L9 17l-5-5"/>',
+    'check-circle': '<circle cx="12" cy="12" r="9"/><path d="M8.4 12.4l2.6 2.6 4.6-5.2"/>',
+    'x-circle': '<circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/>',
+    'book': '<path d="M4 19V6a2 2 0 012-2h12v15H6a2 2 0 00-2 2z"/><path d="M4 19a2 2 0 012-2h12"/>',
+    'edit': '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4z"/>',
+    'alert': '<circle cx="12" cy="12" r="9"/><path d="M12 7.5v5M12 16h.01"/>',
+    'chart': '<path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 5-6"/>',
+    'trend': '<path d="M3 17l6-6 4 4 8-8"/><path d="M21 7h-6M21 7v6"/>',
+    'monitor': '<rect x="2" y="3.5" width="20" height="13" rx="2"/><path d="M8 20.5h8M12 16.5v4"/>',
+    'box': '<path d="M21 8l-9-5-9 5 9 5 9-5z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/>',
+    'wallet': '<rect x="3" y="6" width="18" height="14" rx="3"/><path d="M3 10h18"/><path d="M16.5 15h1.5"/>',
+    'globe': '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 2.5 15.4 0 18M12 3c-2.5 2.6-2.5 15.4 0 18"/>',
+    'bank': '<path d="M3 10l9-6 9 6"/><path d="M5 10v9M19 10v9M9 19v-5h6v5"/><path d="M3 21h18"/>',
+    'play': '<path d="M7 4.5l12 7.5-12 7.5z"/>',
+    'refresh': '<path d="M3.5 12a8.5 8.5 0 0114.6-5.9L21 9"/><path d="M21 3.5V9h-5.5"/><path d="M20.5 12a8.5 8.5 0 01-14.6 5.9L3 15"/><path d="M3 20.5V15h5.5"/>',
+    'trash': '<path d="M4 7h16M9.5 7V4.8h5V7M6.5 7l1 12.5h9L17.5 7"/>',
+    'list': '<path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>',
+    'flag': '<path d="M5 21V4h8.5l-1 3H19l-2 4.5L19 16h-6.5l-1-3H5"/>',
+    'sparkle': '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/>',
+    'settings': '<circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.6V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.6 1.7 1.7 0 00-1.9.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.6-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.6-1.1 1.7 1.7 0 00-.3-1.9l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.9.3H9a1.7 1.7 0 001-1.6V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.6 1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9V9a1.7 1.7 0 001.6 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/>',
+    'download': '<path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M4 20h16"/>',
+    'upload': '<path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M4 20h16"/>',
+    'key': '<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l2 2M15 8l2 2"/>',
+    'moon': '<path d="M20 14.5A8.5 8.5 0 0110 4a8.5 8.5 0 108.9 10.5z"/>',
+    'shield': '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/>',
+    'info': '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+    'trophy': '<path d="M8 4h8v5a4 4 0 01-8 0z"/><path d="M8 5H5v2a3 3 0 003 3M16 5h3v2a3 3 0 01-3 3"/><path d="M12 13v4M9 21h6M10 17h4"/>'
+  };
+  function icon(name, size, cls) {
+    return '<svg class="' + (cls || '') + '" width="' + (size || 20) + '" height="' + (size || 20) +
+      '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      (ICONS[name] || '') + '</svg>';
+  }
+  function ring(pct, size, stroke, color) {
+    var r = (size - stroke) / 2, c = 2 * Math.PI * r, mid = size / 2;
+    return '<svg width="' + size + '" height="' + size + '" viewBox="0 0 ' + size + ' ' + size + '">' +
+      '<circle cx="' + mid + '" cy="' + mid + '" r="' + r + '" fill="none" stroke="var(--line2)" stroke-width="' + stroke + '"/>' +
+      '<circle cx="' + mid + '" cy="' + mid + '" r="' + r + '" fill="none" stroke="' + color + '" stroke-width="' + stroke +
+      '" stroke-linecap="round" stroke-dasharray="' + c.toFixed(1) + '" stroke-dashoffset="' + (c * (1 - Math.min(100, Math.max(0, pct)) / 100)).toFixed(1) +
+      '" transform="rotate(-90 ' + mid + ' ' + mid + ')"/>' +
+      '</svg>';
+  }
+
+  function hl(html, q) {
+    if (!q || q.length > 40) return html;
+    var rx;
+    try { rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'); } catch (e) { return html; }
+    return String(html).split(/(<[^>]*>)/).map(function (part) {
+      if (!part || part.charAt(0) === '<') return part;
+      return part.replace(rx, function (m) { return '<mark>' + m + '</mark>'; });
+    }).join('');
+  }
+
+  /* ---------------------------------------------------------------- 홈 */
+  function homeHTML() {
+    var ta = 0, tp = 0, tw = 0;
+    ORDER.forEach(function (id) { var s = stat(id); ta += s.answered; tp += s.total; tw += s.wrong; });
+    var pct = tp ? Math.round(ta / tp * 100) : 0;
+    var ses = S.session && CERTS[S.session.certId] ? S.session : null;
+    var score = goalScore(), done = goalCheckedCount();
+
+    var rows = ORDER.map(function (id) {
+      var c = CERTS[id], s = stat(id), on = !!S.goal[id];
+      return '<button class="gitem' + (on ? ' on' : '') + '" data-act="goal" data-cert="' + id + '" aria-pressed="' + (on ? 'true' : 'false') + '">' +
+        '<span class="chk">' + icon('check', 13) + '</span>' +
+        '<span class="gn">' + esc(c.short) + '</span>' +
+        '<span class="gprog">' + s.pct + '%</span>' +
+        '<span class="gp">' + c.points.toFixed(1) + '점</span>' +
+        '</button>';
+    }).join('');
+
+    var cards = ORDER.map(function (id) {
+      var c = CERTS[id], s = stat(id);
+      var lastTxt = s.last ? (s.last.score + '/' + s.last.total + '<small>' + Math.round(s.last.score / s.last.total * 100) + '%</small>') : '<small>—</small>';
+      return '<button class="cert-card" data-act="cert" data-cert="' + id + '" style="--c1:' + c.accent + ';--c2:' + c.accent2 + '">' +
+        '<div class="ctop"><div class="cicon">' + icon(ICON_OF[id] || 'book', 21) + '</div>' +
+        '<div class="cname"><b>' + esc(c.name) + '</b><span>' + esc(c.tag) + '</span></div>' +
+        '<div class="chev">' + icon('chevron-right', 19) + '</div></div>' +
+        '<div class="cstats">' +
+        '<div class="st"><i>학습한 문항</i><b>' + s.answered + '<small>/' + s.total + '</small></b></div>' +
+        '<div class="st"><i>최근 점수</i><b>' + lastTxt + '</b></div>' +
+        '<div class="st"><i>오답노트</i><b>' + s.wrong + '<small>문항</small></b></div>' +
+        '</div>' +
+        '<div class="pbrow"><div class="pbar"><i style="width:' + s.pct + '%"></i></div><span>' + s.pct + '%</span></div>' +
+        '</button>';
+    }).join('');
+
+    return '<div class="screen"><div class="scroll">' +
+      '<div class="hero"><div class="htext"><div class="kicker">STUDY 7 · 자격가점 5.0</div>' +
+      '<h1>자격증 7종<br>요약 · 문제 · 오답노트</h1>' +
+      '<p>인터넷 없이도 열려요. 기록은 이 기기에만 저장돼요.</p></div>' +
+      '<button class="icon-btn" data-act="settings" aria-label="설정">' + icon('settings', 21) + '</button></div>' +
+
+      '<div class="goal card">' +
+      '<div class="ghead"><b>자격가점 목표</b><span class="gscore">' + score.toFixed(1) + ' <small>/ 5.0점</small></span></div>' +
+      '<div class="gbar" role="progressbar" aria-valuemin="0" aria-valuemax="5" aria-valuenow="' + score + '"><i style="width:' + (score / 5 * 100) + '%"></i></div>' +
+      '<div class="glist">' + rows +
+      '<div class="gitem fixed"><span class="chk">' + icon('check', 13) + '</span><span class="gn">지게차운전기능사 (보유)</span><span class="gp">0.5점</span></div>' +
+      '</div>' +
+      '<div class="gfoot">과목을 눌러 <b>취득 완료</b>를 체크하세요. 7과목 중 ' + done + '과목 완료 · 지게차 0.5점 포함 총 ' + score.toFixed(1) + '점 (목표까지 ' + (5 - score).toFixed(1) + '점)</div>' +
+      '</div>' +
+
+      '<div class="overall">' +
+      '<div class="ringwrap">' + ring(pct, 62, 7, 'var(--accent)') + '<div class="pctn">' + pct + '%</div></div>' +
+      '<div class="otext"><b>전체 진행률 ' + pct + '%</b>' +
+      '<span>' + tp + '문항 중 ' + ta + '문항 학습 · 오답 ' + tw + '문항</span></div></div>' +
+      (ses ? '<div style="padding:0 16px 14px"><button class="resume" data-act="resume">' +
+        '<div class="rt"><b>이어서 풀던 문제가 있어요</b><span>' + esc(CERTS[ses.certId].short) + ' · ' + esc(ses.title) + ' · ' +
+        Object.keys(ses.answers || {}).length + '/' + ses.ids.length + '문항</span></div>' + icon('chevron-right', 20) + '</button></div>' : '') +
+      '<div class="cert-list">' + cards + '</div>' +
+      '<div class="homefoot"><div class="note">' + (STORAGE_OK
+        ? 'Chrome 메뉴에서 <b>홈 화면에 추가</b>를 누르면 앱처럼 열 수 있어요.<br>학습 기록은 이 브라우저에만 남고 서버로 보내지 않아요.'
+        : '<b style="color:var(--no)">이 브라우저에서는 학습 기록을 저장할 수 없어요.</b><br>Chrome에서 열면 진행률·오답노트가 저장돼요.') + '</div>' +
+      '<button class="linkbtn" data-act="settings">설정 · 백업 · AI</button></div>' +
+      '</div></div>';
+  }
+
+  /* ---------------------------------------------------------------- 자격증 화면 */
+  function certHTML() {
+    var c = CERTS[V.cert], s = stat(c.id), tab = V.tab;
+    var body = tab === 'sum' ? sumHTML(c) : tab === 'quiz' ? quizSetupHTML(c) : wrongHTML(c);
+    return '<div class="screen" style="--accent:' + c.accent + ';--accent2:' + c.accent2 + ';--accent-a:' + c.accent + '1f">' +
+      '<header class="appbar"><button class="icon-btn" data-act="home" aria-label="뒤로">' + icon('chevron-left', 22) + '</button>' +
+      '<div class="ab-title"><b>' + esc(c.name) + '</b><span>' + esc(tab === 'sum' ? '핵심요약' : tab === 'quiz' ? '문제 풀기' : '오답노트') + ' · ' + c.points.toFixed(1) + '점</span></div>' +
+      '<div class="spacer"></div><div class="badge accent">' + s.pct + '%</div></header>' +
+      body + tabbarHTML(c, s) + '</div>';
+  }
+
+  function tabbarHTML(c, s) {
+    var items = [['sum', '요약', 'book'], ['quiz', '문제', 'edit'], ['wrong', '오답', 'alert']];
+    return '<nav class="tabbar">' + items.map(function (it) {
+      var on = V.tab === it[0];
+      return '<button class="' + (on ? 'on' : '') + '" data-act="tab" data-tab="' + it[0] + '">' + icon(it[2], 21) +
+        '<span>' + it[1] + '</span>' +
+        (it[0] === 'wrong' && s.wrong ? '<i class="dot">' + (s.wrong > 99 ? '99+' : s.wrong) + '</i>' : '') + '</button>';
+    }).join('') + '</nav>';
+  }
+
+  /* ---------------- 요약 탭 */
+  function sumHTML(c) {
+    return '<div class="scroll">' +
+      '<div class="searchwrap"><div class="searchbox">' + icon('search', 18) +
+      '<input id="sumq" type="text" inputmode="search" enterkeyhint="search" placeholder="요약에서 키워드 검색 (예: 기준가격)" value="' + esc(UI.q) + '" autocomplete="off" aria-label="요약 검색">' +
+      '<button class="clr" data-act="clearq" aria-label="지우기" style="display:' + (UI.q ? 'grid' : 'none') + '">' + icon('x', 14) + '</button>' +
+      '</div></div>' +
+      '<div id="sumBody" class="sumbody">' + sumBodyHTML(c) + '</div></div>';
+  }
+
+  function sumBodyHTML(c) {
+    var q = (UI.q || '').trim();
+    if (q) return searchHTML(c, q);
+    return c.summary.map(function (ch, i) {
+      return '<div class="acc ch' + (i === 0 ? ' open' : '') + '">' +
+        '<button class="acc-h" data-act="acc"><span class="n">' + pad(i + 1) + '</span>' +
+        '<span class="t">' + esc(ch.t) + '</span>' + (ch.s.length > 1 ? '<span class="cnt">' + ch.s.length + '절</span>' : '') + icon('chevron-down', 18, 'cv') + '</button>' +
+        '<div class="acc-b">' + ch.s.map(function (sec, j) {
+          return '<div class="acc sec' + (i === 0 && j === 0 ? ' open' : '') + '">' +
+            '<button class="acc-h" data-act="acc"><span class="t">' + esc(sec.t) + '</span>' + icon('chevron-down', 16, 'cv') + '</button>' +
+            '<div class="acc-b"><div class="summary">' + sec.h + '</div></div></div>';
+        }).join('') + '</div></div>';
+    }).join('');
+  }
+
+  function searchHTML(c, q) {
+    var ql = q.toLowerCase(), hits = [];
+    c.summary.forEach(function (ch) {
+      ch.s.forEach(function (sec) {
+        if (((sec.t || '') + ' ' + (sec.x || '')).toLowerCase().indexOf(ql) >= 0) hits.push({ ch: ch.t, sec: sec });
+      });
+    });
+    if (!hits.length) {
+      return '<div class="empty"><div class="eicon">' + icon('search', 26) + '</div><b>검색 결과가 없어요</b>' +
+        '<p>다른 단어로 찾아보세요. 띄어쓰기를 빼거나 줄이면 더 잘 찾아요.</p></div>';
+    }
+    return '<div class="srchinfo">‘' + esc(q) + '’ 검색 결과 ' + hits.length + '개</div>' +
+      hits.map(function (h) {
+        return '<div class="srchitem"><div class="sh"><span>' + esc(h.ch) + '</span><b>' + hl(esc(h.sec.t), q) + '</b></div>' +
+          '<div class="sb summary">' + hl(h.sec.h, q) + '</div></div>';
+      }).join('');
+  }
+
+  /* ---------------- 문제 탭 (설정) */
+  function findRound(c, id) {
+    for (var i = 0; i < c.rounds.length; i++) if (c.rounds[i].id === id) return c.rounds[i];
+    return c.rounds[0];
+  }
+  function examMinutes(c, n) {
+    var per = c.exam.minutes / c.exam.items;
+    return Math.max(3, Math.round(per * n));
+  }
+
+  function quizSetupHTML(c) {
+    var rid = UI.round[c.id] || c.rounds[0].id;
+    var rnd = findRound(c, rid);
+    var hist = S.history.filter(function (h) { return h.cert === c.id; }).slice(0, 4);
+    var ses = S.session && S.session.certId === c.id ? S.session : null;
+    var n = rid === 'random' ? 20 : rnd.ids.length;
+    var limitTxt = UI.timer ? (UI.mode === 'exam' ? '모의고사 약 ' + examMinutes(c, n) + '분 카운트다운' : '경과 시간 표시') : '타이머 꺼짐';
+
+    return '<div class="scroll"><div class="qsetup">' +
+      (ses ? '<button class="resume" data-act="resume"><div class="rt"><b>이어서 풀기</b><span>' + esc(ses.title) + ' · ' +
+        Object.keys(ses.answers || {}).length + '/' + ses.ids.length + '문항 진행 중</span></div>' + icon('chevron-right', 20) + '</button>' : '') +
+
+      '<div class="sect-t">회차 선택</div>' +
+      '<div class="chips">' +
+      c.rounds.map(function (r) {
+        return '<button class="chip' + (r.id === rid ? ' on' : '') + '" data-act="round" data-round="' + r.id + '">' +
+          '<b>' + esc(r.name) + '</b><span>' + esc(r.sub) + '</span></button>';
+      }).join('') +
+      '<button class="chip' + (rid === 'random' ? ' on' : '') + '" data-act="round" data-round="random"><b>랜덤 20</b><span>전체에서 추첨</span></button>' +
+      '</div>' +
+
+      '<div class="sect-t">풀이 모드</div>' +
+      '<div class="seg">' +
+      '<button class="' + (UI.mode === 'practice' ? 'on' : '') + '" data-act="mode" data-mode="practice">' + icon('sparkle', 15) + '즉시 채점</button>' +
+      '<button class="' + (UI.mode === 'exam' ? 'on' : '') + '" data-act="mode" data-mode="exam">' + icon('flag', 15) + '모의고사</button>' +
+      '</div>' +
+      '<div class="seghint">' + (UI.mode === 'practice'
+        ? '보기를 누르면 바로 정답과 해설이 나와요. 틀린 문항은 자동으로 오답노트에 담겨요.'
+        : '다 풀고 나서 한 번에 채점해요. 문항 수에 맞춰 제한시간이 걸려요.') + '</div>' +
+
+      '<div class="togglerow"><div class="tt"><b>타이머</b><span>' + limitTxt + '</span></div>' +
+      '<button class="sw' + (UI.timer ? ' on' : '') + '" data-act="timer" aria-label="타이머" aria-pressed="' + (UI.timer ? 'true' : 'false') + '"><i></i></button></div>' +
+
+      '<div style="height:2px"></div>' +
+      '<button class="btn primary" data-act="start">' + icon('play', 17) + (UI.mode === 'exam' ? '모의고사 시작' : '학습 시작') + '</button>' +
+      '<div class="tiny muted" style="text-align:center">' + esc(rid === 'random' ? '전체 문항에서 20개를 뽑아요' : rnd.name + ' · ' + rnd.sub) + '</div>' +
+
+      '<div class="sect-t" style="margin-top:8px">최근 기록</div>' +
+      (hist.length ? '<div class="histlist">' + hist.map(function (h) {
+        var p = Math.round(h.score / h.total * 100);
+        var tone = p >= 80 ? 'var(--ok)' : p >= 60 ? 'var(--accent)' : 'var(--no)';
+        return '<div class="hist"><div class="h1"><b>' + esc(h.title) + ' · ' + (h.mode === 'exam' ? '모의고사' : '연습') + '</b>' +
+          '<span>' + fmtDate(h.ts) + ' · ' + fmtDur(h.secs) + '</span></div>' +
+          '<div class="hs" style="color:' + tone + '">' + h.score + '/' + h.total + '<span style="font-size:11px;color:var(--muted)"> · ' + p + '%</span></div></div>';
+      }).join('') + '</div>'
+        : '<div class="empty" style="padding:20px 12px"><b>아직 기록이 없어요</b><p>첫 회차를 풀면 점수가 여기에 쌓여요.</p></div>') +
+      '</div></div>';
+  }
+
+  /* ---------------- 오답노트 */
+  function wrongHTML(c) {
+    var w = getWrong(c.id), ids = Object.keys(w).sort(function (a, b) { return w[b].t - w[a].t; });
+    var head = '<div class="whead"><div class="wt"><b>오답 ' + ids.length + '문항</b>' +
+      '<span>틀린 문항은 자동으로 모여요. 맞히면 여기서 뺄 수 있어요.</span></div></div>';
+
+    if (!ids.length) {
+      return '<div class="scroll"><div class="wnote">' + head +
+        '<div class="empty"><div class="eicon">' + icon('check-circle', 26) + '</div><b>오답노트가 비었어요</b>' +
+        '<p>문제를 틀리면 이곳에 자동으로 담겨요. 복습할 때 여기만 보면 돼요.</p></div></div></div>';
+    }
+
+    return '<div class="scroll"><div class="wnote">' + head +
+      '<button class="btn soft sm" data-act="retryWrong">' + icon('refresh', 16) + '오답 ' + ids.length + '문항 다시 풀기</button>' +
+      ids.map(function (qid) {
+        var q = QIDX[c.id][qid], e = w[qid];
+        if (!q) return '';
+        return '<div class="witem">' +
+          '<button class="wh" data-act="wopen"><span class="wn">' + (e.n > 1 ? e.n + '번' : '오답') + '</span>' +
+          '<span class="wb"><span class="wtxt">' + q.stem + '</span>' +
+          '<span class="wmeta">' + esc(q.area) + ' · ' + fmtDate(e.t) + '</span></span>' + icon('chevron-down', 18, 'cv') + '</button>' +
+          '<div class="wbody">' +
+          q.opts.map(function (o, i) {
+            return '<div class="ol' + (i === q.ans ? ' ok' : '') + '"><b>' + CIRC[i] + '</b><span>' + o + '</span></div>';
+          }).join('') +
+          '<div class="expbox">' + q.exp + '</div>' +
+          '<div class="acts"><button class="btn ghost sm" data-act="wdel" data-qid="' + qid + '">' + icon('trash', 15) + '오답노트에서 빼기</button></div>' +
+          '</div></div>';
+      }).join('') +
+      '</div></div>';
+  }
+
+  /* ---------------------------------------------------------------- 퀴즈 */
+  function elapsedSec(st) {
+    if (!st) return 0;
+    var s = Math.floor((now() - (st.startedAt || now())) / 1000);
+    return s < 0 ? 0 : s;
+  }
+
+  function startSession(certId, roundId, mode, timerOn, retryIds) {
+    var c = CERTS[certId], ids, title, limit = 0;
+    if (retryIds) { ids = retryIds.slice(); title = '오답 다시 풀기'; mode = 'practice'; }
+    else if (roundId === 'random') { ids = shuffle(c.questions.map(function (q) { return q.id; })).slice(0, 20); title = '랜덤 20문항'; }
+    else { var r = findRound(c, roundId); ids = r.ids.slice(); title = r.name; }
+    if (mode === 'exam' && timerOn) limit = examMinutes(c, ids.length) * 60;
+    S.session = {
+      certId: certId, roundId: retryIds ? 'wrong' : roundId, mode: mode, title: title,
+      ids: ids, idx: 0, answers: {}, revealed: {}, startedAt: now(), elapsed: 0,
+      timerOn: !!timerOn, limit: limit, retry: !!retryIds
+    };
+    save();
+    V = { name: 'quiz' };
+    render();
+    var sc = document.querySelector('.scroll'); if (sc) sc.scrollTop = 0;
+  }
+
+  function quizHTML() {
+    var st = S.session, c = CERTS[st.certId];
+    var qid = st.ids[st.idx], q = QIDX[c.id][qid];
+    var n = st.ids.length, i = st.idx;
+    var picked = st.answers[qid], rev = !!st.revealed[qid];
+    var practice = st.mode === 'practice';
+    var answered = Object.keys(st.answers).length;
+    var right = rev && picked === q.ans;
+
+    var opts = q.opts.map(function (o, k) {
+      var cls = '';
+      if (practice && rev) {
+        if (k === q.ans) cls = ' ok locked';
+        else if (k === picked) cls = ' no locked';
+        else cls = ' dim locked';
+      } else if (picked === k) cls = ' sel';
+      return '<button class="opt' + cls + '" data-act="opt" data-i="' + k + '">' +
+        '<span class="ob">' + CIRC[k] + '</span><span class="ot">' + o + '</span>' +
+        (practice && rev && k === q.ans ? '<span class="mark" style="color:var(--ok)">' + icon('check', 18) + '</span>' : '') +
+        (practice && rev && k === picked && k !== q.ans ? '<span class="mark" style="color:var(--no)">' + icon('x', 18) + '</span>' : '') +
+        '</button>';
+    }).join('');
+
+    var exp = '';
+    if (practice && rev) {
+      exp = '<div class="expwrap"><div class="exphd ' + (right ? 'ok' : 'no') + '">' +
+        icon(right ? 'check-circle' : 'x-circle', 16) + '<b>' + (right ? '정답이에요' : '정답은 ' + CIRC[q.ans] + '예요') + '</b></div>' +
+        '<div class="expbox">' + q.exp + '</div>' +
+        (st.retry && right && isWrong(c.id, qid) ? '<div class="expact"><button class="btn soft sm" data-act="dropwrong" data-qid="' + qid + '">' + icon('trash', 15) + '오답노트에서 빼기</button></div>' : '') +
+        (st.retry && !right ? '<div class="done-note">' + icon('alert', 14) + '오답노트에 그대로 남겨둘게요</div>' : '') +
+        '<div class="expact"><button class="btn ghost sm" data-act="aigen" data-qid="' + qid + '">' + icon('sparkle', 15) + 'AI로 변형 문제 만들기</button></div>' +
+        '</div>';
+    }
+
+    var foot;
+    if (practice) {
+      foot = rev
+        ? '<button class="btn primary" data-act="next">' + (i === n - 1 ? '결과 보기' : '다음 문제') + '</button>'
+        : '<div class="hint">보기를 고르면 바로 채점돼요</div>';
+    } else {
+      foot = '<button class="btn ghost" data-act="prev"' + (i === 0 ? ' disabled' : '') + '>이전</button>' +
+        '<button class="btn primary" data-act="next">' + (i === n - 1 ? '채점하기' : '다음') + '</button>';
+    }
+
+    var timer = st.timerOn ? '<div class="timer" id="timer"></div>' : '<div class="tiny muted">' + (i + 1) + '/' + n + '</div>';
+
+    return '<div class="screen" style="--accent:' + c.accent + ';--accent2:' + c.accent2 + ';--accent-a:' + c.accent + '1f">' +
+      '<header class="appbar"><button class="icon-btn" data-act="exit" aria-label="나가기">' + icon('x', 21) + '</button>' +
+      '<div class="ab-title"><b>' + esc(st.title) + '</b><span>' + (practice ? '즉시 채점' : '모의고사') +
+      (st.retry ? ' · 오답 복습' : '') + '</span></div><div class="spacer"></div>' + timer + '</header>' +
+      '<div class="qbar"><i style="width:' + (i / n * 100) + '%"></i></div>' +
+      '<div class="scroll"><div class="pad">' +
+      '<div class="qmeta"><span class="qnum">' + (i + 1) + '<span>/' + n + '</span></span>' +
+      '<span class="badge">' + esc(q.area) + '</span><div class="grow"></div>' +
+      (!practice ? '<span class="tiny muted" style="margin-right:2px">응답 ' + answered + '</span>' : '') +
+      '<button class="mini" data-act="numgrid">' + icon('list', 13) + ' 번호</button></div>' +
+      '<div class="qstem">' + q.stem + '</div>' +
+      '<div class="opts">' + opts + '</div>' + exp +
+      '<div style="height:14px"></div></div></div>' +
+      '<footer class="qfoot">' + foot + '</footer></div>';
+  }
+
+  function answerOpt(k) {
+    var st = S.session; if (!st) return;
+    var q = QIDX[st.certId][st.ids[st.idx]], qid = q.id;
+    if (st.mode === 'practice') {
+      if (st.revealed[qid]) return;
+      st.answers[qid] = k; st.revealed[qid] = true;
+      var ok = k === q.ans;
+      markSeen(st.certId, qid, ok);
+      if (!ok) addWrong(st.certId, qid);
+      save(); render();
+    } else {
+      st.answers[qid] = k; save();
+      var btns = document.querySelectorAll('.opt');
+      for (var i = 0; i < btns.length; i++) btns[i].classList.remove('sel');
+      var t = document.querySelector('.opt[data-i="' + k + '"]');
+      if (t) t.classList.add('sel');
+      var cnt = document.querySelector('.qmeta .muted');
+      if (cnt) cnt.textContent = '응답 ' + Object.keys(st.answers).length;
+    }
+  }
+
+  function nextQ() {
+    var st = S.session; if (!st) return;
+    if (st.idx < st.ids.length - 1) {
+      st.idx++; save(); render();
+      var sc = document.querySelector('.scroll'); if (sc) sc.scrollTop = 0;
+    } else if (st.mode === 'exam') {
+      var blanks = st.ids.length - Object.keys(st.answers).length;
+      if (blanks > 0) {
+        confirmBox('아직 ' + blanks + '문항이 비어 있어요', '비어 있는 문항은 틀린 것으로 채점돼요. 지금 채점할까요?', '채점하기', finish);
+      } else finish();
+    } else finish();
+  }
+
+  function finish() {
+    var st = S.session; if (!st) return;
+    var c = CERTS[st.certId], score = 0, areas = {}, wrongIds = [];
+    st.ids.forEach(function (qid) {
+      var q = QIDX[c.id][qid], a = st.answers[qid], ok = (a === q.ans);
+      var pa = areas[q.area] || (areas[q.area] = { c: 0, t: 0 });
+      pa.t++; if (ok) { pa.c++; score++; } else wrongIds.push(qid);
+      markSeen(c.id, qid, ok);
+      if (!ok && st.mode === 'exam') addWrong(c.id, qid);
+    });
+    var rec = {
+      cert: c.id, title: st.title, mode: st.mode, score: score, total: st.ids.length,
+      ts: now(), secs: elapsedSec(st), areas: areas, roundId: st.roundId
+    };
+    S.history.unshift(rec);
+    if (S.history.length > 120) S.history.length = 120;
+    RESULT = { rec: rec, wrongIds: wrongIds, retry: st.retry };
+    S.session = null; save();
+    stopTick();
+    V = { name: 'result' }; render();
+    var sc = document.querySelector('.scroll'); if (sc) sc.scrollTop = 0;
+  }
+
+  /* ---------------------------------------------------------------- 결과 */
+  function judge(c, rec) {
+    var pct = rec.score / rec.total * 100;
+    var pass = c.exam.pass || 60;
+    var detail, labels = [];
+    var groups = null;
+    /* 실제 시험 문항 수만큼 풀었을 때만 과목 과락을 판정한다(표본 회차는 전체 정답률로 판정) */
+    if (c.exam.subjects && c.exam.subjects.length && rec.total >= c.exam.items) {
+      groups = c.exam.subjects.map(function (s) {
+        var agg = { name: s.name, min: s.min, c: 0, t: 0 };
+        Object.keys(rec.areas).forEach(function (a) {
+          var key = s.name.replace(/^[0-9]과목\s*/, '').replace(/\s+/g, '');
+          var norm = a.replace(/^[0-9]과목\s*/, '').replace(/\s+/g, '');
+          if (a.indexOf(s.name) === 0 || norm.indexOf(key) === 0 || key.indexOf(norm) === 0) {
+            agg.c += rec.areas[a].c; agg.t += rec.areas[a].t;
+          }
+        });
+        return agg;
+      });
+      /* 문항이 3개 미만인 영역은 과락 판정에서 제외(랜덤·부분 회차 보호) */
+      var fail = groups.filter(function (g) { return g.t >= 3 && (g.c / g.t * 100) < g.min; });
+      labels = groups.filter(function (g) { return g.t > 0; }).map(function (g) {
+        return g.name.replace(/^[0-9]과목\s*/, '') + ' ' + Math.round(g.c / g.t * 100) + '%';
+      });
+      detail = '정답률 ' + Math.round(pct) + '% · 합격선 전체 ' + pass + '% + 과목별 최저 ' +
+        Math.min.apply(null, groups.filter(function (g) { return g.t > 0; }).map(function (g) { return g.min; })) + '%';
+      if (fail.length) return { tone: 'no', label: '과락 주의', detail: detail + ' · ' + fail[0].name.replace(/^[0-9]과목\s*/, '') + ' 부족' };
+      return { tone: pct >= pass ? 'ok' : 'no', label: pct >= pass ? '합격권이에요' : '조금 더 필요해요', detail: detail };
+    }
+    var keys = Object.keys(rec.areas);
+    var scores = keys.map(function (a) { return rec.areas[a].c / rec.areas[a].t * 100; });
+    var minArea = scores.length ? Math.min.apply(null, scores) : 100;
+    if (c.exam.perSubject && minArea < c.exam.perSubject) {
+      return { tone: 'no', label: '과락이 있어요', detail: '정답률 ' + Math.round(pct) + '% · 과목 최저 ' + Math.round(minArea) + '% (과락 ' + c.exam.perSubject + '%)' };
+    }
+    return {
+      tone: pct >= pass ? 'ok' : 'no',
+      label: pct >= pass ? '합격권이에요' : '조금 더 필요해요',
+      detail: '정답률 ' + Math.round(pct) + '% · 합격선 ' + pass + '%' + (c.exam.passText ? ' · ' + c.exam.passText : '')
+    };
+  }
+
+  function resultHTML() {
+    if (!RESULT) { return homeHTML(); }
+    var c = CERTS[RESULT.rec.cert], r = RESULT.rec;
+    var pct = Math.round(r.score / r.total * 100);
+    var j = judge(c, r);
+    var toneColor = j.tone === 'ok' ? 'var(--ok)' : j.tone === 'no' ? 'var(--no)' : 'var(--accent)';
+
+    var bars = Object.keys(r.areas).map(function (a) {
+      var x = r.areas[a], p = Math.round(x.c / x.t * 100);
+      return '<div class="abrow"><div class="lab"><span>' + esc(a) + '</span><i>' + x.c + '/' + x.t + ' · ' + p + '%</i></div>' +
+        '<div class="pbar"><i style="width:' + p + '%"></i></div></div>';
+    }).join('');
+
+    return '<div class="screen" style="--accent:' + c.accent + ';--accent2:' + c.accent2 + ';--accent-a:' + c.accent + '1f">' +
+      '<header class="appbar"><button class="icon-btn" data-act="goCert" aria-label="닫기">' + icon('chevron-left', 22) + '</button>' +
+      '<div class="ab-title"><b>채점 결과</b><span>' + esc(c.short) + ' · ' + esc(r.title) + ' · ' + (r.mode === 'exam' ? '모의고사' : '연습') + '</span></div></header>' +
+      '<div class="scroll">' +
+      '<div class="rhero"><div class="ringwrap">' + ring(pct, 150, 12, toneColor) +
+      '<div class="pct"><b>' + pct + '<small>%</small></b><span>' + r.score + ' / ' + r.total + '문항</span></div></div>' +
+      '<div class="rlabel" style="color:' + toneColor + '">' + esc(j.label) + '</div>' +
+      '<div class="rsub">' + esc(j.detail) + '<br>이 회차 ' + r.total + '문항 기준 예상치예요 (실제 시험 ' + c.exam.items + '문항)</div></div>' +
+      '<div class="rblocks">' +
+      '<div class="card rblock"><div class="rbt">영역별 정답률</div>' + bars + '</div>' +
+      '<div class="card rblock"><div class="rbt">이번 회차</div><div class="rstat">' +
+      '<div class="s"><b>' + r.score + '</b><i>정답</i></div>' +
+      '<div class="s"><b>' + (r.total - r.score) + '</b><i>오답</i></div>' +
+      '<div class="s"><b>' + fmtDur(r.secs) + '</b><i>걸린 시간</i></div></div>' +
+      '<div class="tiny muted">' + (r.mode === 'exam'
+        ? (r.total - r.score > 0 ? '틀린 ' + (r.total - r.score) + '문항을 오답노트에 담았어요.' : '전부 맞혔어요. 완벽해요!')
+        : (r.total - r.score > 0 ? '틀린 문항은 오답노트에 담겼어요. 복습해 보세요.' : '전부 맞혔어요!')) + '</div></div>' +
+      '</div>' +
+      '<div class="rfoot">' +
+      (RESULT.wrongIds.length ? '<button class="btn primary" data-act="retryMissed">' + icon('refresh', 17) + '틀린 ' + RESULT.wrongIds.length + '문항 다시 풀기</button>' : '') +
+      '<button class="btn ghost" data-act="goWrong">오답노트 보기</button>' +
+      '<button class="btn ghost" data-act="goHome">홈으로</button>' +
+      '</div></div></div>';
+  }
+
+  /* ---------------------------------------------------------------- 설정 */
+  function settingsHTML() {
+    var th = S.settings.theme;
+    var keyOn = aiKeyPresent();
+    return '<div class="screen">' +
+      '<header class="appbar"><button class="icon-btn" data-act="home" aria-label="뒤로">' + icon('chevron-left', 22) + '</button>' +
+      '<div class="ab-title"><b>설정</b><span>화면 · AI · 백업</span></div></header>' +
+      '<div class="scroll"><div class="setwrap">' +
+
+      '<div class="setgroup"><div class="sgt">화면</div>' +
+      '<div class="setrow"><div class="sl"><b>테마</b><span>다크모드 포함 화면 색상</span></div></div>' +
+      '<div style="padding:0 14px 14px"><div class="seg">' +
+      ['auto', 'light', 'dark'].map(function (t) {
+        var n = t === 'auto' ? '자동' : t === 'light' ? '라이트' : '다크';
+        return '<button class="' + (th === t ? 'on' : '') + '" data-act="theme" data-theme="' + t + '">' + (t === 'dark' ? icon('moon', 14) : '') + n + '</button>';
+      }).join('') + '</div></div></div>' +
+
+      '<div class="setgroup"><div class="sgt">Gemini AI 변형 문제</div>' +
+      '<div class="setrow"><div class="sl"><b>API 키</b><span>' + (keyOn
+        ? '저장된 키 ' + aiMaskKey(AI.key) + ' · 기존 학습앱 키를 그대로 써요'
+        : 'Google AI Studio에서 발급한 키를 넣어 주세요. 키는 이 기기에만 저장돼요.') + '</span></div>' +
+      '<div class="sr">' + (keyOn ? '연결됨' : '없음') + '</div></div>' +
+      '<div class="keyrow"><input id="aiKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="AIza... (Gemini API 키)" aria-label="Gemini API 키">' +
+      '<button class="btn soft" data-act="aiSave">저장</button></div>' +
+      (keyOn ? '<div class="keyrow"><button class="btn ghost sm" data-act="aiTest" style="flex:1">연결 테스트</button>' +
+        '<button class="btn ghost sm" data-act="aiClear" style="flex:1">키 삭제</button></div>' : '') +
+      '<div class="setrow" style="border-top:1px solid var(--line2)"><div class="sl"><b>모델</b><span>기본은 최신 Flash 모델</span></div></div>' +
+      '<div style="padding:0 14px 14px"><div class="seg">' +
+      ['gemini-2.5-flash', 'gemini-2.0-flash'].map(function (m) {
+        return '<button class="' + (aiModel() === m ? 'on' : '') + '" data-act="aiModel" data-model="' + m + '">' + m.replace('gemini-', '') + '</button>';
+      }).join('') + '</div></div>' +
+      '<div class="togglerow" style="border-radius:0;border-left:0;border-right:0;border-bottom:0"><div class="tt"><b>틀린 문제에서 AI 변형 생성</b><span>채점 후 버튼으로 같은 개념의 새 문제를 만들어요</span></div>' +
+      '<button class="sw' + (S.settings.aiOnWrong ? ' on' : '') + '" data-act="aiToggle" aria-label="AI 변형 사용" aria-pressed="' + (S.settings.aiOnWrong ? 'true' : '') + '"><i></i></button></div>' +
+      '<div class="aistatus" id="aiTestMsg">' + icon('info', 14) + '<span>키를 저장한 뒤 연결 테스트로 확인할 수 있어요.</span></div>' +
+      '</div>' +
+
+      '<div class="setgroup"><div class="sgt">학습 기록 백업</div>' +
+      '<div class="setrow"><div class="sl"><b>JSON으로 내려받기</b><span>진행률·오답노트·목표 체크를 파일로 저장해요. AI 키는 포함되지 않아요.</span></div>' +
+      '<button class="btn soft sm" style="width:auto;padding:0 14px" data-act="backup">' + icon('download', 15) + '저장</button></div>' +
+      '<div class="setrow"><div class="sl"><b>백업 파일 복원</b><span>저장해 둔 JSON을 불러와 기록을 되살려요. 현재 기록은 덮어써져요.</span></div>' +
+      '<button class="btn ghost sm" style="width:auto;padding:0 14px" data-act="restorePick">' + icon('upload', 15) + '복원</button></div>' +
+      '<input id="restoreFile" type="file" accept="application/json,.json" style="display:none" aria-label="백업 파일 선택">' +
+      '</div>' +
+
+      '<div class="setgroup"><div class="sgt">앱 정보</div>' +
+      '<div class="setrow"><div class="sl"><b>7과목 · ' + ORDER.reduce(function (n, id) { return n + CERTS[id].questions.length; }, 0) + '문항</b><span>요약 ' + ORDER.reduce(function (n, id) { return n + CERTS[id].summary.length; }, 0) + '장 · 오프라인 동작 · PWA</span></div></div>' +
+      '<div class="setrow"><div class="sl"><b>학습 기록 초기화</b><span>진행률·오답노트·목표 체크를 모두 지워요. 되돌릴 수 없어요.</span></div>' +
+      '<button class="btn ghost sm" style="width:auto;padding:0 14px;color:var(--no)" data-act="reset">초기화</button></div>' +
+      '<div class="setrow"><div class="sl"><b>앱으로 설치</b><span>Chrome 메뉴 → 홈 화면에 추가를 누르면 앱처럼 열려요.</span></div></div>' +
+      '</div>' +
+
+      '<div class="about">만든 날 ' + esc(DATA.built || '-') + ' · 기록은 이 브라우저(localStorage)에만 저장되고 서버로 전송되지 않아요. AI 문제 생성은 입력한 키로 Google Gemini에 직접 요청하며, 요청 내용은 현재 문항의 개념뿐이에요.</div>' +
+      '</div></div></div>';
+  }
+
+  /* ---------------------------------------------------------------- 시트/토스트 */
+  var suppressUntil = 0, openedAt = 0;
+  function closeSheet() {
+    var list = document.querySelectorAll('.modal');
+    if (!list.length) return;
+    suppressUntil = Date.now() + 170;
+    for (var i = 0; i < list.length; i++) (function (m) {
+      m.classList.remove('in');
+      m.style.pointerEvents = 'none';
+      setTimeout(function () { if (m.parentNode) m.parentNode.removeChild(m); }, 190);
+    })(list[i]);
+  }
+  function openSheet(inner) {
+    var old = document.querySelectorAll('.modal');
+    for (var i = 0; i < old.length; i++) if (old[i].parentNode) old[i].parentNode.removeChild(old[i]);
+    var d = document.createElement('div');
+    d.className = 'modal'; d.id = 'sheetRoot';
+    d.innerHTML = '<div class="sheet" data-sheet><div class="grab"></div>' + inner + '</div>';
+    document.body.appendChild(d);
+    openedAt = Date.now();
+    requestAnimationFrame(function () { d.classList.add('in'); });
+    d.addEventListener('click', function (e) {
+      /* 시트 내부를 다시 그리면서 클릭 대상이 문서에서 떨어져 나간 경우는 무시한다 */
+      if (!e.target || !e.target.isConnected) return;
+      if (e.target.closest('[data-close]')) { closeSheet(); return; }
+      if (!e.target.closest('[data-sheet]') && Date.now() - openedAt > 250) closeSheet();
+    });
+    return d;
+  }
+  function confirmBox(title, msg, okText, onOk) {
+    if (document.querySelector('.modal')) return;
+    var d = openSheet('<h3>' + esc(title) + '</h3><p>' + esc(msg) + '</p>' +
+      '<div class="row"><button class="btn ghost" data-close>취소</button><button class="btn danger" id="cfmOk">' + esc(okText) + '</button></div>');
+    d.querySelector('#cfmOk').addEventListener('click', function () { closeSheet(); onOk(); });
+  }
+  function toast(msg) {
+    var t = document.createElement('div');
+    t.className = 'toast'; t.textContent = msg;
+    document.body.appendChild(t);
+    requestAnimationFrame(function () { t.classList.add('in'); });
+    setTimeout(function () {
+      t.classList.remove('in');
+      setTimeout(function () { if (t.parentNode) t.parentNode.removeChild(t); }, 260);
+    }, 2100);
+  }
+
+  /* ---------------------------------------------------------------- 타이머 */
+  function startTick() {
+    stopTick();
+    updateTimer();
+    tickT = setInterval(function () {
+      if (!S.session || V.name !== 'quiz') { stopTick(); return; }
+      updateTimer();
+    }, 1000);
+  }
+  function stopTick() { if (tickT) { clearInterval(tickT); tickT = null; } }
+  function updateTimer() {
+    var el = document.getElementById('timer');
+    if (!el || !S.session) return;
+    var st = S.session, e = elapsedSec(st);
+    if (st.limit) {
+      var rem = st.limit - e;
+      el.innerHTML = icon('clock', 13) + (rem >= 0 ? fmtSec(rem) : '+' + fmtSec(-rem));
+      el.classList.toggle('warn', rem <= 300);
+      if (rem < -1 && !st.over) { st.over = true; toast('제한시간이 지났어요. 채점할 수 있어요.'); }
+    } else {
+      el.innerHTML = icon('clock', 13) + fmtSec(e);
+    }
+  }
+
+  /* ---------------------------------------------------------------- 테마 */
+  function applyTheme() {
+    var t = S.settings.theme || 'auto';
+    if (t === 'auto') document.documentElement.removeAttribute('data-theme');
+    else document.documentElement.setAttribute('data-theme', t);
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      var dark = t === 'dark' || (t === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      var all = document.querySelectorAll('meta[name="theme-color"]');
+      for (var i = 0; i < all.length; i++) all[i].setAttribute('content', dark ? '#0E1116' : '#F3F5F9');
+    }
+  }
+
+  /* ---------------------------------------------------------------- Gemini AI */
+  var AI_KEY_LS = 'nh_risk_quiz_gemini_key_v1';   /* 기존 학습앱과 같은 키 저장소 */
+  var AI_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+  var AI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models/';
+  var AI = { key: '', busy: false };
+  var AI_TIMEOUT_MS = 45000;
+
+  function loadAiKey() {
+    AI.key = '';
+    try { AI.key = localStorage.getItem(AI_KEY_LS) || ''; } catch (e) { }
+  }
+  function saveAiKey(k) {
+    AI.key = String(k || '').trim();
+    try { localStorage.setItem(AI_KEY_LS, AI.key); return true; } catch (e) { return false; }
+  }
+  function clearAiKey() {
+    AI.key = '';
+    try { localStorage.removeItem(AI_KEY_LS); } catch (e) { }
+  }
+  function aiKeyPresent() { return !!AI.key; }
+  function aiModel() {
+    var m = S.settings.aiModel;
+    return AI_MODELS.indexOf(m) >= 0 ? m : AI_MODELS[0];
+  }
+  function aiMaskKey(k) {
+    var s = String(k || '');
+    return s.length >= 8 ? '••••' + s.slice(-4) : '••••';
+  }
+  function aiErrorText(status, detail) {
+    var d = String(detail || '');
+    if (/API key not valid|API_KEY_INVALID|invalid api key/i.test(d)) return 'API 키가 올바르지 않아요. Google AI Studio에서 확인해 주세요';
+    if (status === 400) return '요청이 거부됐어요(400). 모델 선택과 키를 확인해 주세요';
+    if (status === 401 || status === 403) return '키 권한이 막혔어요(' + status + '). 키를 다시 만들어 주세요';
+    if (status === 429) return '무료 한도(쿼터)를 다 썼어요. 잠시 뒤 다시 시도해 주세요';
+    if (status === 404) return '모델을 찾을 수 없어요(404). 모델을 바꿔 보세요';
+    if (status >= 500) return 'Gemini 서버가 잠시 불안정해요(' + status + ')';
+    return 'Gemini 응답 오류(' + status + ')';
+  }
+  function geminiCall(body) {
+    var key = String(AI.key || '').trim();
+    if (!key) return Promise.reject(new Error('Gemini API 키가 없어요'));
+    var url = AI_ENDPOINT + encodeURIComponent(aiModel()) + ':generateContent?key=' + encodeURIComponent(key);
+    var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) { } }, AI_TIMEOUT_MS) : null;
+    return fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: ctrl ? ctrl.signal : undefined
+    }).catch(function (err) {
+      if (timer) clearTimeout(timer);
+      throw new Error(err && err.name === 'AbortError' ? '응답이 너무 늦어요(시간 초과)' : '네트워크 오류 — 인터넷 연결을 확인해 주세요');
+    }).then(function (res) {
+      if (timer) clearTimeout(timer);
+      return res.json().catch(function () { return null; }).then(function (data) {
+        if (!res.ok) {
+          var detail = data && data.error ? (data.error.message || data.error.status || '') : '';
+          throw new Error(aiErrorText(res.status, detail));
+        }
+        var cand = data && data.candidates && data.candidates[0];
+        var parts = cand && cand.content && cand.content.parts;
+        var text = parts ? parts.map(function (p) { return p.text || ''; }).join('') : '';
+        if (!text) throw new Error('Gemini가 빈 답변을 보냈어요. 다시 시도해 주세요');
+        return text;
+      });
+    });
+  }
+
+  function aiPromptFor(seed) {
+    return [
+      '너는 한국 자격시험 문제 출제자다. 아래 문항과 같은 개념을 묻지만 숫자·상황·표현을 바꾼 새로운 4지선다 문제 1개를 만들어라.',
+      '조건: 보기는 정확히 4개, 정답은 1개, 해설은 2~3문장으로 근거를 설명. 사실과 다른 내용을 만들지 말 것.',
+      '출력은 아래 JSON만. 코드블록·설명 없이 JSON 객체 하나만 출력해라.',
+      '{"stem":"문제 지문","opts":["보기1","보기2","보기3","보기4"],"ans":0,"exp":"해설"}',
+      'ans는 정답 보기의 0부터 시작하는 번호다.',
+      '',
+      '[원문항]',
+      '영역: ' + (seed.area || '') + ' / ' + (seed.topic || ''),
+      '지문: ' + String(seed.stem || '').replace(/<[^>]+>/g, ''),
+      '보기: ' + seed.opts.map(function (o, i) { return (i + 1) + ') ' + String(o).replace(/<[^>]+>/g, ''); }).join(' | '),
+      '정답: ' + (seed.ans + 1) + '번',
+      '해설: ' + String(seed.exp || '').replace(/<[^>]+>/g, '')
+    ].join('\n');
+  }
+
+  function aiParse(text) {
+    var t = String(text || '').replace(/```json/gi, '').replace(/```/g, '').trim();
+    var s = t.indexOf('{'), e = t.lastIndexOf('}');
+    if (s < 0 || e <= s) throw new Error('AI 응답을 이해하지 못했어요');
+    var obj = JSON.parse(t.slice(s, e + 1));
+    var stem = String(obj.stem || obj.question || '').trim();
+    var opts = (obj.opts || obj.options || []).map(function (o) { return String(o); });
+    var ans = Number(obj.ans != null ? obj.ans : obj.answer);
+    var exp = String(obj.exp || obj.explanation || '').trim();
+    if (!stem || opts.length !== 4) throw new Error('AI가 보기 4개짜리 문제를 만들지 못했어요');
+    if (!(ans >= 0 && ans <= 3)) throw new Error('AI 정답 번호가 올바르지 않아요');
+    return { stem: esc(stem), opts: opts.map(esc), ans: ans, exp: esc(exp), ai: true };
+  }
+
+  function openAiSheet(qid) {
+    var st = S.session; if (!st) return;
+    var seed = QIDX[st.certId][qid];
+    if (!aiKeyPresent()) {
+      var d0 = openSheet('<h3>Gemini 키가 필요해요</h3><p>AI 변형 문제는 내 Gemini API 키로 만들어요. 설정에서 키를 저장하면 기존 학습앱에 넣어 둔 키도 그대로 불러와요.</p>' +
+        '<div class="row"><button class="btn ghost" data-close>닫기</button><button class="btn primary" id="goSet">설정 열기</button></div>');
+      d0.querySelector('#goSet').addEventListener('click', function () { closeSheet(); V = { name: 'settings' }; render(); });
+      return;
+    }
+    if (!S.settings.aiOnWrong) { toast('설정에서 AI 변형 사용을 켜 주세요'); return; }
+    openSheet('<div id="aiBox"><div class="aiq"><div class="aihd">' + icon('sparkle', 14) + 'AI 변형 문제 만드는 중</div>' +
+      '<div class="row" style="color:var(--muted);font-size:13px;margin-top:4px"><span class="spin"></span><span>Gemini ' + esc(aiModel()) + '에 요청했어요…</span></div></div></div>');
+
+    var prompt = aiPromptFor(seed);
+    geminiCall({
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      generationConfig: { temperature: 0.95, maxOutputTokens: 1400 }
+    }).then(function (text) {
+      var q = aiParse(text);
+      AIQ = { q: q, picked: -1, revealed: false, seedId: qid, cert: st.certId };
+      renderAiSheet();
+    }).catch(function (err) {
+      var box = document.getElementById('aiBox');
+      if (!box) return;
+      box.innerHTML = '<div class="aiq"><div class="aihd" style="color:var(--no)">' + icon('alert', 14) + '생성하지 못했어요</div>' +
+        '<p>' + esc(err.message || '알 수 없는 오류') + '</p>' +
+        '<div class="row" style="margin-top:14px"><button class="btn ghost" data-close>닫기</button>' +
+        '<button class="btn soft" id="aiRetry">다시 시도</button></div></div>';
+      var rb = document.getElementById('aiRetry');
+      if (rb) rb.addEventListener('click', function () { closeSheet(); openAiSheet(qid); });
+    });
+  }
+
+  function renderAiSheet() {
+    var box = document.getElementById('aiBox');
+    if (!box || !AIQ) return;
+    var q = AIQ.q;
+    var opts = q.opts.map(function (o, k) {
+      var cls = '';
+      if (AIQ.revealed) {
+        if (k === q.ans) cls = ' ok locked';
+        else if (k === AIQ.picked) cls = ' no locked';
+        else cls = ' dim locked';
+      } else if (AIQ.picked === k) cls = ' sel';
+      return '<button class="opt' + cls + '" data-ai="' + k + '"><span class="ob">' + CIRC[k] + '</span><span class="ot">' + o + '</span></button>';
+    }).join('');
+    box.innerHTML = '<div class="aiq">' +
+      '<div class="aihd">' + icon('sparkle', 14) + 'AI 변형 문제 · ' + esc(aiModel()) + '</div>' +
+      '<div class="qstem">' + q.stem + '</div>' +
+      '<div class="opts" style="gap:8px">' + opts + '</div>' +
+      (AIQ.revealed ? '<div class="expwrap"><div class="exphd ' + (AIQ.picked === q.ans ? 'ok' : 'no') + '">' +
+        icon(AIQ.picked === q.ans ? 'check-circle' : 'x-circle', 16) +
+        '<b>' + (AIQ.picked === q.ans ? '정답이에요' : '정답은 ' + CIRC[q.ans] + '예요') + '</b></div>' +
+        '<div class="expbox">' + q.exp + '</div></div>' : '') +
+      '<div class="row" style="margin-top:14px">' +
+      '<button class="btn ghost" data-close>닫기</button>' +
+      (AIQ.revealed ? '<button class="btn ghost" id="aiAgain">한 문제 더</button>' : '') +
+      '</div>' +
+      '<p class="tiny muted" style="margin-top:10px">AI가 만든 문제예요. 실제 시험 문항과 다를 수 있으니 개념 확인용으로만 써 주세요.</p>' +
+      '</div>';
+    var again = document.getElementById('aiAgain');
+    if (again) again.addEventListener('click', function () { closeSheet(); openAiSheet(AIQ.seedId); });
+    var optsEls = box.querySelectorAll('[data-ai]');
+    for (var i = 0; i < optsEls.length; i++) {
+      optsEls[i].addEventListener('click', function (e) {
+        if (AIQ.revealed) return;
+        var k = parseInt(e.currentTarget.getAttribute('data-ai'), 10);
+        AIQ.picked = k; AIQ.revealed = true;
+        renderAiSheet();
+      });
+    }
+  }
+
+  function aiTest() {
+    var msg = document.getElementById('aiTestMsg');
+    if (msg) msg.className = 'aistatus';
+    if (msg) msg.innerHTML = '<span class="spin"></span><span>연결 확인 중…</span>';
+    geminiCall({
+      contents: [{ role: 'user', parts: [{ text: '연결 테스트입니다. "확인"이라고만 답하세요.' }] }],
+      generationConfig: { temperature: 0, maxOutputTokens: 32 }
+    }).then(function (text) {
+      if (!msg) return;
+      msg.className = 'aistatus ok';
+      msg.innerHTML = icon('check-circle', 14) + '<span>연결됐어요 · ' + esc(aiModel()) + ' 응답: ' + esc(String(text).slice(0, 40)) + '</span>';
+    }).catch(function (err) {
+      if (!msg) return;
+      msg.className = 'aistatus no';
+      msg.innerHTML = icon('alert', 14) + '<span>' + esc(err.message || '연결 실패') + '</span>';
+    });
+  }
+
+  /* ---------------------------------------------------------------- 백업 */
+  function backupData() {
+    return {
+      app: 'cert-study-pwa', version: 2, exportedAt: new Date().toISOString(),
+      prog: S.prog, wrong: S.wrong, history: S.history, goal: S.goal,
+      settings: { theme: S.settings.theme, aiModel: S.settings.aiModel, aiOnWrong: S.settings.aiOnWrong }
+    };
+  }
+  function doBackup() {
+    var data = backupData();
+    var json = JSON.stringify(data);
+    var blob = new Blob([json], { type: 'application/json' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = '자격증7종_학습기록_' + today() + '.json';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); if (a.parentNode) a.parentNode.removeChild(a); }, 1200);
+    toast('백업 파일을 저장했어요 (AI 키 제외)');
+  }
+  function restoreFrom(text) {
+    var d;
+    try { d = JSON.parse(text); } catch (e) { toast('JSON 파일을 읽지 못했어요'); return; }
+    if (!d || (d.app !== 'cert-study-pwa' && !d.prog)) { toast('이 앱의 백업 파일이 아니에요'); return; }
+    confirmBox('백업을 복원할까요?', '지금 기록을 백업 파일의 내용으로 덮어써요. 되돌릴 수 없어요.', '복원', function () {
+      S.prog = d.prog || {};
+      S.wrong = d.wrong || {};
+      S.history = Array.isArray(d.history) ? d.history : [];
+      S.goal = d.goal || {};
+      if (d.settings) S.settings = Object.assign(defaultSettings(), d.settings);
+      S.session = null;
+      save(); applyTheme();
+      V = { name: 'home' }; RESULT = null; render();
+      toast('학습 기록을 복원했어요');
+    });
+  }
+
+  /* ---------------------------------------------------------------- 렌더 */
+  function viewKey() {
+    if (V.name === 'cert') return 'cert:' + V.cert + ':' + V.tab;
+    return V.name;
+  }
+  function render() {
+    var app = document.getElementById('app');
+    var prev = app.querySelector('.scroll');
+    var same = !!prev && prev.getAttribute('data-vk') === viewKey();
+    var top = same ? prev.scrollTop : 0;
+
+    if (V.name === 'home') app.innerHTML = homeHTML();
+    else if (V.name === 'cert') app.innerHTML = certHTML();
+    else if (V.name === 'quiz') app.innerHTML = quizHTML();
+    else if (V.name === 'settings') app.innerHTML = settingsHTML();
+    else app.innerHTML = resultHTML();
+
+    var sc = app.querySelector('.scroll');
+    if (sc) {
+      sc.setAttribute('data-vk', viewKey());
+      if (same && V.name !== 'quiz') sc.scrollTop = top;
+    }
+    if (V.name === 'quiz') startTick(); else stopTick();
+    if (V.name === 'cert' && V.tab === 'sum') {
+      var inp = document.getElementById('sumq');
+      if (inp) inp.value = UI.q;
+    }
+    document.body.setAttribute('data-view', V.name);
+  }
+
+  /* ---------------------------------------------------------------- 이벤트 */
+  document.addEventListener('input', function (e) {
+    if (e.target && e.target.id === 'sumq') {
+      UI.q = e.target.value;
+      var clr = document.querySelector('.searchbox .clr');
+      if (clr) clr.style.display = UI.q ? 'grid' : 'none';
+      var body = document.getElementById('sumBody');
+      if (body && V.name === 'cert' && V.tab === 'sum') body.innerHTML = sumBodyHTML(CERTS[V.cert]);
+    }
+  });
+
+  document.addEventListener('change', function (e) {
+    if (e.target && e.target.id === 'restoreFile') {
+      var f = e.target.files && e.target.files[0];
+      if (!f) return;
+      var r = new FileReader();
+      r.onload = function () { restoreFrom(String(r.result || '')); };
+      r.onerror = function () { toast('파일을 읽지 못했어요'); };
+      r.readAsText(f);
+      e.target.value = '';
+    }
+  });
+
+  document.addEventListener('click', function (e) {
+    if (suppressUntil && Date.now() < suppressUntil && !(e.target.closest && e.target.closest('[data-sheet]'))) {
+      suppressUntil = 0;
+      e.stopPropagation(); e.preventDefault();
+    }
+  }, true);
+
+  document.addEventListener('click', function (e) {
+    var t = e.target.closest('[data-act]');
+    if (!t) return;
+    var act = t.getAttribute('data-act');
+    var cert = V.cert || (S.session && S.session.certId);
+
+    switch (act) {
+      case 'cert':
+        V = { name: 'cert', cert: t.getAttribute('data-cert'), tab: 'sum' };
+        UI.q = '';
+        S.ui.tab[t.getAttribute('data-cert')] = 'sum'; save();
+        render(); break;
+
+      case 'goal':
+        var gid = t.getAttribute('data-cert');
+        if (S.goal[gid]) delete S.goal[gid]; else S.goal[gid] = 1;
+        save(); render();
+        toast(!S.goal[gid]
+          ? CERTS[gid].short + ' 체크 해제'
+          : (goalScore() >= 5 ? '자격가점 5.0점 달성!' : CERTS[gid].short + ' 취득 완료 · ' + goalScore().toFixed(1) + '점'));
+        break;
+
+      case 'home':
+        if (V.name === 'cert') S.ui.tab[V.cert] = V.tab;
+        save(); V = { name: 'home' }; RESULT = null; render(); break;
+
+      case 'goHome':
+        V = { name: 'home' }; RESULT = null; render(); break;
+
+      case 'goCert':
+        V = { name: 'cert', cert: RESULT.rec.cert, tab: 'quiz' }; RESULT = null; render(); break;
+
+      case 'settings':
+        V = { name: 'settings' }; render(); break;
+
+      case 'tab':
+        V.tab = t.getAttribute('data-tab');
+        S.ui.tab[V.cert] = V.tab; save();
+        UI.q = '';
+        render(); break;
+
+      case 'acc': {
+        var acc = t.closest('.acc');
+        if (!acc) break;
+        acc.classList.toggle('open');
+        if (acc.classList.contains('ch') && acc.classList.contains('open')) {
+          var secs = acc.querySelectorAll(':scope > .acc-b > .acc.sec');
+          var anyOpen = false;
+          for (var si = 0; si < secs.length; si++) if (secs[si].classList.contains('open')) anyOpen = true;
+          if (!anyOpen && secs.length) secs[0].classList.add('open');
+        }
+        break;
+      }
+
+      case 'clearq':
+        UI.q = ''; render();
+        var inp = document.getElementById('sumq'); if (inp) inp.focus();
+        break;
+
+      case 'round':
+        UI.round[V.cert] = t.getAttribute('data-round');
+        render(); break;
+
+      case 'mode':
+        UI.mode = t.getAttribute('data-mode');
+        render(); break;
+
+      case 'timer':
+        UI.timer = !UI.timer; render(); break;
+
+      case 'start': {
+        var rid = UI.round[V.cert] || CERTS[V.cert].rounds[0].id;
+        startSession(V.cert, rid, UI.mode, UI.timer);
+        break;
+      }
+
+      case 'resume': {
+        if (!S.session) { render(); break; }
+        var st = S.session;
+        st.startedAt = now() - (st.elapsed || 0) * 1000;
+        V = { name: 'quiz' }; save(); render();
+        var sc = document.querySelector('.scroll'); if (sc) sc.scrollTop = 0;
+        break;
+      }
+
+      case 'retryWrong': {
+        var ids = Object.keys(getWrong(V.cert));
+        if (!ids.length) break;
+        startSession(V.cert, 'wrong', 'practice', UI.timer, shuffle(ids));
+        break;
+      }
+
+      case 'wopen': {
+        var it = t.closest('.witem');
+        if (it) it.classList.toggle('open');
+        break;
+      }
+
+      case 'wdel':
+        dropWrong(V.cert, t.getAttribute('data-qid'));
+        toast('오답노트에서 뺐어요');
+        render();
+        break;
+
+      case 'dropwrong':
+        if (!S.session) break;
+        dropWrong(S.session.certId, t.getAttribute('data-qid'));
+        toast('오답노트에서 뺐어요');
+        render();
+        break;
+
+      case 'opt':
+        answerOpt(parseInt(t.getAttribute('data-i'), 10));
+        break;
+
+      case 'next':
+        nextQ(); break;
+
+      case 'prev':
+        if (S.session && S.session.idx > 0) {
+          S.session.idx--; save(); render();
+          var s2 = document.querySelector('.scroll'); if (s2) s2.scrollTop = 0;
+        }
+        break;
+
+      case 'exit':
+        confirmBox('학습을 그만할까요?', '지금 나가면 이번 회차에 푼 내용은 사라져요. 채점한 결과만 기록에 남아요.', '나가기', function () {
+          if (S.session) { S.session = null; save(); }
+          V = { name: 'cert', cert: cert, tab: 'quiz' };
+          render();
+        });
+        break;
+
+      case 'numgrid': showNumGrid(); break;
+
+      case 'jump': {
+        var k = parseInt(t.getAttribute('data-i'), 10);
+        if (S.session) { S.session.idx = k; save(); closeSheet(); render(); }
+        break;
+      }
+
+      case 'retryMissed': {
+        if (!RESULT || !RESULT.wrongIds.length) break;
+        var cId = RESULT.rec.cert, ids2 = RESULT.wrongIds.slice();
+        RESULT = null;
+        startSession(cId, 'wrong', 'practice', UI.timer, ids2);
+        break;
+      }
+
+      case 'goWrong': {
+        var cc = RESULT.rec.cert; RESULT = null;
+        V = { name: 'cert', cert: cc, tab: 'wrong' };
+        S.ui.tab[cc] = 'wrong'; save(); render();
+        break;
+      }
+
+      case 'theme':
+        S.settings.theme = t.getAttribute('data-theme');
+        save(); applyTheme(); render();
+        break;
+
+      case 'aiSave': {
+        var el = document.getElementById('aiKeyInput');
+        var v = el ? el.value.trim() : '';
+        if (!v) { toast('API 키를 입력해 주세요'); break; }
+        if (saveAiKey(v)) { toast('키를 저장했어요'); render(); }
+        else toast('이 브라우저에서는 키를 저장할 수 없어요');
+        break;
+      }
+
+      case 'aiClear':
+        clearAiKey(); toast('키를 삭제했어요'); render(); break;
+
+      case 'aiTest':
+        aiTest(); break;
+
+      case 'aiModel':
+        S.settings.aiModel = t.getAttribute('data-model');
+        save(); render(); break;
+
+      case 'aiToggle':
+        S.settings.aiOnWrong = !S.settings.aiOnWrong;
+        save(); render(); break;
+
+      case 'aigen':
+        openAiSheet(t.getAttribute('data-qid')); break;
+
+      case 'backup':
+        doBackup(); break;
+
+      case 'restorePick': {
+        var rf = document.getElementById('restoreFile');
+        if (rf) rf.click();
+        break;
+      }
+
+      case 'reset':
+        confirmBox('학습 기록을 초기화할까요?', '진행률·최근 점수·오답노트·목표 체크가 모두 지워져요. 되돌릴 수 없어요.', '초기화', function () {
+          try { localStorage.removeItem(KEY); } catch (err) { }
+          S = blank(); AIQ = null; V = { name: 'home' }; RESULT = null;
+          applyTheme(); render();
+          toast('학습 기록을 지웠어요');
+        });
+        break;
+    }
+  });
+
+  function showNumGrid() {
+    var st = S.session; if (!st) return;
+    var total = st.ids.length;
+    var cells = st.ids.map(function (qid, i) {
+      var cls = i === st.idx ? 'cur' : (st.answers[qid] !== undefined ? 'done' : '');
+      if (st.mode === 'practice' && st.revealed[qid] && st.answers[qid] !== QIDX[st.certId][qid].ans) cls = 'wrongm';
+      return '<button class="' + cls + '" data-act="jump" data-i="' + i + '">' + (i + 1) + '</button>';
+    }).join('');
+    openSheet('<h3>문항 번호</h3><p class="tiny muted">' + total + '문항 · 응답 ' + Object.keys(st.answers).length + '개</p>' +
+      '<div class="numgrid">' + cells + '</div>' +
+      '<div class="legend"><span><i style="background:var(--accent-a)"></i>푼 문항</span>' +
+      '<span><i style="background:var(--no-a)"></i>틀린 문항</span>' +
+      '<span><i style="background:var(--line)"></i>안 푼 문항</span></div>');
+  }
+
+  /* ---------------------------------------------------------------- 시작 */
+  loadAiKey();
+  applyTheme();
+  if (window.matchMedia) {
+    try {
+      window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () {
+        if ((S.settings.theme || 'auto') === 'auto') applyTheme();
+      });
+    } catch (e) { }
+  }
+  render();
+
+  /* Service Worker */
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('sw.js').catch(function () { /* 오프라인 등록 실패는 조용히 무시 */ });
+    });
+  }
+})();
