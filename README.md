@@ -25,8 +25,9 @@
 - 자격가점 5.0점 목표 체크와 과목별 진도
 - 다크모드(자동/라이트/다크)
 - 진도 JSON 백업·복원
-- Gemini API 실시간 변형 문제(`gemini-2.5-flash` 기본, `gemini-2.0-flash` 선택)
+- Gemini API 실시간 변형 문제(`gemini-3.5-flash-lite` 기본, `gemini-3.8-flash`·`gemini-3.6-flash` 선택)
   - 키는 localStorage `nh_risk_quiz_gemini_key_v1`에만 저장되며 코드·백업에 포함되지 않습니다.
+  - 선택한 모델이 404면 `ListModels`로 현용 Flash 모델을 찾아 자동 전환합니다(옛 모델명은 자동 마이그레이션).
 
 ## 실행
 
