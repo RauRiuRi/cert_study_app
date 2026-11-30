@@ -681,6 +681,7 @@
   function closeSheet() {
     var list = document.querySelectorAll('.modal');
     if (!list.length) return;
+    MODAL_OPEN = false;
     suppressUntil = Date.now() + 170;
     for (var i = 0; i < list.length; i++) (function (m) {
       m.classList.remove('in');
@@ -695,6 +696,7 @@
     d.className = 'modal'; d.id = 'sheetRoot';
     d.innerHTML = '<div class="sheet" data-sheet><div class="grab"></div>' + inner + '</div>';
     document.body.appendChild(d);
+    MODAL_OPEN = true;
     openedAt = Date.now();
     requestAnimationFrame(function () { d.classList.add('in'); });
     d.addEventListener('click', function (e) {
@@ -986,6 +988,68 @@
     });
   }
 
+  /* ---------------------------------------------------------------- 뒤로가기(안드로이드 back) 연동 */
+  var NAVKEY = null;        /* 지금 히스토리 엔트리에 담긴 화면 키 */
+  var NAV_FROZEN = false;   /* popstate로 되돌리는 중에는 엔트리를 새로 쌓지 않는다 */
+  var MODAL_OPEN = false;   /* 모달(시트·확인창)이 떠 있는지 — DOM 제거 애니메이션과 무관하게 즉시 반영 */
+
+  function viewSnap() {
+    if (V.name === 'cert') return { n: 'cert', c: V.cert, t: V.tab };
+    if (V.name === 'result') return { n: 'result', c: RESULT ? RESULT.rec.cert : null };
+    return { n: V.name };
+  }
+  function navKey(v) {
+    if (!v || !v.n || v.n === 'home') return 'home';
+    if (v.n === 'cert') return 'cert:' + v.c + ':' + v.t;
+    if (v.n === 'result') return 'result:' + v.c;
+    return v.n;
+  }
+  function syncHistory() {
+    if (NAV_FROZEN) { NAVKEY = navKey(viewSnap()); return; }
+    if (!window.history || !history.pushState) return;
+    var snap = viewSnap(), k = navKey(snap);
+    if (k === NAVKEY) return;
+    /* 퀴즈를 떠나는 경우(결과 보기·나가기)는 되돌아갈 퀴즈 화면이 없으니 엔트리를 교체한다 */
+    var replace = (NAVKEY === 'quiz') && !!history.replaceState && !!history.state;
+    try {
+      if (replace) history.replaceState({ certstudy: 1, v: snap }, '');
+      else history.pushState({ certstudy: 1, v: snap }, '');
+    } catch (e) { return; }
+    NAVKEY = k;
+  }
+  function restoreView(v) {
+    if (!v || !v.n || v.n === 'home') { V = { name: 'home' }; RESULT = null; return; }
+    if (v.n === 'settings') { V = { name: 'settings' }; return; }
+    if (v.n === 'cert' && CERTS[v.c]) {
+      V = { name: 'cert', cert: v.c, tab: (v.t === 'quiz' || v.t === 'wrong') ? v.t : 'sum' };
+      return;
+    }
+    if (v.n === 'quiz') {
+      if (S.session) { V = { name: 'quiz' }; return; }
+      if (CERTS[v.c]) { V = { name: 'cert', cert: v.c, tab: 'quiz' }; return; }
+      V = { name: 'home' }; return;
+    }
+    if (v.n === 'result') {
+      if (RESULT) { V = { name: 'result' }; return; }
+      V = { name: 'home' }; RESULT = null; return;
+    }
+    V = { name: 'home' }; RESULT = null;
+  }
+  window.addEventListener('popstate', function () {
+    /* 모달이 떠 있으면 뒤로가기는 모달만 닫는다(화면은 그대로) */
+    if (MODAL_OPEN) {
+      closeSheet();
+      try { if (history.pushState) history.pushState({ certstudy: 1, v: viewSnap() }, ''); } catch (e) { }
+      return;
+    }
+    var st = null;
+    try { st = history.state; } catch (e) { }
+    var snap = (st && st.certstudy && st.v) ? st.v : { n: 'home' };
+    NAVKEY = navKey(snap);
+    NAV_FROZEN = true;
+    try { restoreView(snap); render(); } finally { NAV_FROZEN = false; }
+  });
+
   /* ---------------------------------------------------------------- 렌더 */
   function viewKey() {
     if (V.name === 'cert') return 'cert:' + V.cert + ':' + V.tab;
@@ -1014,6 +1078,7 @@
       if (inp) inp.value = UI.q;
     }
     document.body.setAttribute('data-view', V.name);
+    syncHistory();
   }
 
   /* ---------------------------------------------------------------- 이벤트 */
@@ -1271,6 +1336,18 @@
   /* ---------------------------------------------------------------- 시작 */
   loadAiKey();
   applyTheme();
+  (function initHistory() {
+    try { if ('scrollRestoration' in history) history.scrollRestoration = 'manual'; } catch (e) { }
+    var st = null;
+    try { st = history.state; } catch (e) { }
+    if (st && st.certstudy && st.v) {
+      NAVKEY = navKey(st.v);
+      restoreView(st.v);
+    }
+    NAVKEY = navKey(viewSnap());   /* 되돌리지 못한 화면은 홈으로 맞춘다 */
+  })();
+  /* 앱을 다시 열었을 때 퀴즈가 바로 복원되면, 닫혀 있던 시간은 풀이 시간에 넣지 않는다 */
+  if (V.name === 'quiz' && S.session) S.session.startedAt = now() - (S.session.elapsed || 0) * 1000;
   if (window.matchMedia) {
     try {
       window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () {
@@ -1282,6 +1359,12 @@
 
   /* Service Worker */
   if ('serviceWorker' in navigator) {
+    /* 새 버전이 제어권을 가져오면 한 번만 다시 열어 최신 앱으로 맞춘다 */
+    var hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', function () {
+      if (!hadController) { hadController = true; return; }
+      try { location.reload(); } catch (e) { }
+    });
     window.addEventListener('load', function () {
       navigator.serviceWorker.register('sw.js').catch(function () { /* 오프라인 등록 실패는 조용히 무시 */ });
     });
