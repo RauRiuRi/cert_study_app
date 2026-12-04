@@ -36,6 +36,12 @@
       b.excluded = (s.excluded && typeof s.excluded === 'object') ? s.excluded : {};
       b.ui = s.ui || { tab: {} }; if (!b.ui.tab) b.ui.tab = {};
       b.session = s.session || null;
+      /* 제외된 문항은 이어 풀기 목록에서도 뺀다(제외 뒤에 이어 풀기를 눌러도 다시 나오지 않게) */
+      if (b.session && b.session.ids && b.session.ids.length) {
+        b.session.ids = b.session.ids.filter(function (id) { return !b.excluded[id]; });
+        if (!b.session.ids.length) b.session = null;
+        else if (!(b.session.idx < b.session.ids.length)) b.session.idx = b.session.ids.length - 1;
+      }
       b.settings = Object.assign(defaultSettings(), s.settings || {});
       /* 옛 모델명이 남아 있으면 현행 기본 모델로 조용히 이전 */
       if (AI_MODELS.indexOf(b.settings.aiModel) < 0) { b.settings.aiModel = AI_MODELS[0]; MODEL_MIGRATED = true; }
@@ -1473,6 +1479,14 @@
       case 'resume': {
         if (!S.session) { render(); break; }
         var st = S.session;
+        st.ids = st.ids.filter(function (id) { return !isExcluded(id) && QIDX[st.certId][id]; });
+        if (!st.ids.length) {
+          S.session = null; save();
+          V = { name: 'cert', cert: st.certId, tab: 'quiz' }; render();
+          toast('이어 풀 문항이 없어요 — 제외를 복구해 주세요');
+          break;
+        }
+        if (!(st.idx < st.ids.length)) st.idx = st.ids.length - 1;
         st.startedAt = now() - (st.elapsed || 0) * 1000;
         V = { name: 'quiz' }; save(); render();
         var sc = document.querySelector('.scroll'); if (sc) sc.scrollTop = 0;
