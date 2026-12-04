@@ -23,7 +23,7 @@
     return { theme: 'auto', aiModel: 'gemini-3.5-flash-lite', aiOnWrong: true };
   }
   function blank() {
-    return { v: 2, prog: {}, wrong: {}, history: [], ui: { tab: {} }, session: null, settings: defaultSettings(), goal: {} };
+    return { v: 3, prog: {}, wrong: {}, excluded: {}, history: [], ui: { tab: {} }, session: null, settings: defaultSettings(), goal: {} };
   }
   function load() {
     try {
@@ -33,6 +33,7 @@
       if (!s || typeof s !== 'object') return blank();
       var b = blank();
       b.prog = s.prog || {}; b.wrong = s.wrong || {}; b.history = s.history || [];
+      b.excluded = (s.excluded && typeof s.excluded === 'object') ? s.excluded : {};
       b.ui = s.ui || { tab: {} }; if (!b.ui.tab) b.ui.tab = {};
       b.session = s.session || null;
       b.settings = Object.assign(defaultSettings(), s.settings || {});
@@ -48,7 +49,8 @@
   })();
   var S = load();
   if (MODEL_MIGRATED) save();
-  var UI = { q: '', round: {}, mode: 'practice', timer: true };
+  var UI = { q: '', round: {}, wf: {}, mode: 'practice', timer: true };
+  var APP_VERSION = '2.0';
   var V = { name: 'home' };
   var RESULT = null;
   var AIQ = null;          /* 현재 화면에 띄운 AI 변형 문항 */
@@ -74,13 +76,53 @@
   function dropWrong(cert, qid) { var w = getWrong(cert); if (w[qid]) { delete w[qid]; save(); } }
   function isWrong(cert, qid) { return !!getWrong(cert)[qid]; }
 
+  /* ------------------------------------------------ 🚫 문제 제외/복구
+     아는 문제·불필요한 문제를 출제 대상에서 빼 둔다. 기록(진행률·오답)은 지우지 않고
+     출제·오답노트·진도 분모에서만 빼며, 문제 탭의 제외 목록에서 언제든 복구한다. */
+  function getExcluded() {
+    if (!S.excluded || typeof S.excluded !== 'object') S.excluded = {};
+    return S.excluded;
+  }
+  function isExcluded(qid) { return !!getExcluded()[qid]; }
+  function excludeQuestion(qid) {
+    if (!qid) return false;
+    getExcluded()[qid] = now(); save(); return true;
+  }
+  function restoreQuestion(qid) {
+    var ex = getExcluded();
+    if (!ex[qid]) return false;
+    delete ex[qid]; save(); return true;
+  }
+  function excludedIds(certId) {
+    var ex = getExcluded();
+    return CERTS[certId].questions.filter(function (q) { return !!ex[q.id]; }).map(function (q) { return q.id; });
+  }
+  function restoreAllExcluded(certId) {
+    var ex = getExcluded(), n = 0;
+    CERTS[certId].questions.forEach(function (q) { if (ex[q.id]) { delete ex[q.id]; n++; } });
+    if (n) save();
+    return n;
+  }
+  /* 제외하지 않은 문항 id — 출제·전체 문제 풀기·랜덤의 풀 */
+  function activeIds(certId) {
+    var ex = getExcluded();
+    return CERTS[certId].questions.filter(function (q) { return !ex[q.id]; }).map(function (q) { return q.id; });
+  }
+
   function stat(id) {
-    var c = CERTS[id], seen = getProg(id).seen, total = c.questions.length;
-    var answered = Object.keys(seen).length, last = null;
+    var c = CERTS[id], seen = getProg(id).seen, ex = getExcluded();
+    var total = 0, answered = 0, wrong = 0;
+    c.questions.forEach(function (q) {
+      if (ex[q.id]) return;
+      total++;
+      if (seen[q.id]) answered++;
+    });
+    Object.keys(getWrong(id)).forEach(function (qid) { if (!ex[qid] && QIDX[id][qid]) wrong++; });
+    var last = null;
     for (var i = 0; i < S.history.length; i++) { if (S.history[i].cert === id) { last = S.history[i]; break; } }
     return {
       answered: answered, total: total, pct: total ? Math.round(answered / total * 100) : 0,
-      last: last, wrong: Object.keys(getWrong(id)).length
+      last: last, wrong: wrong, excluded: excludedIds(id).length
     };
   }
 
@@ -188,8 +230,8 @@
 
   /* ---------------------------------------------------------------- 홈 */
   function homeHTML() {
-    var ta = 0, tp = 0, tw = 0;
-    ORDER.forEach(function (id) { var s = stat(id); ta += s.answered; tp += s.total; tw += s.wrong; });
+    var ta = 0, tp = 0, tw = 0, tx = 0;
+    ORDER.forEach(function (id) { var s = stat(id); ta += s.answered; tp += s.total; tw += s.wrong; tx += s.excluded; });
     var pct = tp ? Math.round(ta / tp * 100) : 0;
     var ses = S.session && CERTS[S.session.certId] ? S.session : null;
     var score = goalScore(), done = goalCheckedCount();
@@ -206,7 +248,7 @@
 
     var cards = ORDER.map(function (id) {
       var c = CERTS[id], s = stat(id);
-      var lastTxt = s.last ? (s.last.score + '/' + s.last.total + '<small>' + Math.round(s.last.score / s.last.total * 100) + '%</small>') : '<small>—</small>';
+      var lastTxt = s.last ? (s.last.score + '/' + s.last.total + '<small> · ' + Math.round(s.last.score / s.last.total * 100) + '%</small>') : '<small>—</small>';
       return '<button class="cert-card" data-act="cert" data-cert="' + id + '" style="--c1:' + c.accent + ';--c2:' + c.accent2 + '">' +
         '<div class="ctop"><div class="cicon">' + icon(ICON_OF[id] || 'book', 21) + '</div>' +
         '<div class="cname"><b>' + esc(c.name) + '</b><span>' + esc(c.tag) + '</span></div>' +
@@ -217,6 +259,7 @@
         '<div class="st"><i>오답노트</i><b>' + s.wrong + '<small>문항</small></b></div>' +
         '</div>' +
         '<div class="pbrow"><div class="pbar"><i style="width:' + s.pct + '%"></i></div><span>' + s.pct + '%</span></div>' +
+        (s.excluded ? '<div class="tiny muted" style="font-size:10.5px;text-align:right;margin-top:-4px">제외 ' + s.excluded + '문항은 진도에서 빠져요</div>' : '') +
         '</button>';
     }).join('');
 
@@ -238,7 +281,7 @@
       '<div class="overall">' +
       '<div class="ringwrap">' + ring(pct, 62, 7, 'var(--accent)') + '<div class="pctn">' + pct + '%</div></div>' +
       '<div class="otext"><b>전체 진행률 ' + pct + '%</b>' +
-      '<span>' + tp + '문항 중 ' + ta + '문항 학습 · 오답 ' + tw + '문항</span></div></div>' +
+      '<span>' + tp + '문항 중 ' + ta + '문항 학습 · 오답 ' + tw + '문항' + (tx ? ' · 제외 ' + tx + '문항' : '') + '</span></div></div>' +
       (ses ? '<div style="padding:0 16px 14px"><button class="resume" data-act="resume">' +
         '<div class="rt"><b>이어서 풀던 문제가 있어요</b><span>' + esc(CERTS[ses.certId].short) + ' · ' + esc(ses.title) + ' · ' +
         Object.keys(ses.answers || {}).length + '/' + ses.ids.length + '문항</span></div>' + icon('chevron-right', 20) + '</button></div>' : '') +
@@ -327,22 +370,31 @@
   function quizSetupHTML(c) {
     var rid = UI.round[c.id] || c.rounds[0].id;
     var rnd = findRound(c, rid);
+    var act = activeIds(c.id), actTotal = act.length, exN = excludedIds(c.id).length;
+    var roundCount = function (r) { return r.ids.filter(function (qid) { return !isExcluded(qid); }).length; };
     var hist = S.history.filter(function (h) { return h.cert === c.id; }).slice(0, 4);
     var ses = S.session && S.session.certId === c.id ? S.session : null;
-    var n = rid === 'random' ? 20 : rnd.ids.length;
+    var n = rid === 'random' ? Math.min(20, actTotal) : roundCount(rnd);
     var limitTxt = UI.timer ? (UI.mode === 'exam' ? '모의고사 약 ' + examMinutes(c, n) + '분 카운트다운' : '경과 시간 표시') : '타이머 꺼짐';
 
     return '<div class="scroll"><div class="qsetup">' +
       (ses ? '<button class="resume" data-act="resume"><div class="rt"><b>이어서 풀기</b><span>' + esc(ses.title) + ' · ' +
         Object.keys(ses.answers || {}).length + '/' + ses.ids.length + '문항 진행 중</span></div>' + icon('chevron-right', 20) + '</button>' : '') +
 
+      '<button class="fullcard" data-act="startAll"' + (actTotal ? '' : ' disabled') + '>' +
+      '<span class="fi">' + icon('list', 19) + '</span>' +
+      '<span class="ft"><b>전체 문제 풀기' + (actTotal ? ' · ' + actTotal + '문항' : '') + '</b>' +
+      '<span>' + (actTotal ? '회차·랜덤 제한 없이 이 과목 전 문항을 섞어서 한 번에 풀어요' : '이 과목에 풀 수 있는 문항이 없어요 — 제외를 복구해 주세요') + '</span></span>' +
+      icon('chevron-right', 18) + '</button>' +
+
       '<div class="sect-t">회차 선택</div>' +
       '<div class="chips">' +
       c.rounds.map(function (r) {
-        return '<button class="chip' + (r.id === rid ? ' on' : '') + '" data-act="round" data-round="' + r.id + '">' +
-          '<b>' + esc(r.name) + '</b><span>' + esc(r.sub) + '</span></button>';
+        var rc = roundCount(r);
+        return '<button class="chip' + (r.id === rid ? ' on' : '') + '" data-act="round" data-round="' + r.id + '"' + (rc ? '' : ' disabled') + '>' +
+          '<b>' + esc(r.name) + '</b><span>' + (rc ? rc + '문항' : '제외됨') + '</span></button>';
       }).join('') +
-      '<button class="chip' + (rid === 'random' ? ' on' : '') + '" data-act="round" data-round="random"><b>랜덤 20</b><span>전체에서 추첨</span></button>' +
+      '<button class="chip' + (rid === 'random' ? ' on' : '') + '" data-act="round" data-round="random"' + (actTotal ? '' : ' disabled') + '><b>랜덤 20</b><span>' + (actTotal > 20 ? '전체에서 추첨' : actTotal + '문항 전체') + '</span></button>' +
       '</div>' +
 
       '<div class="sect-t">풀이 모드</div>' +
@@ -351,15 +403,15 @@
       '<button class="' + (UI.mode === 'exam' ? 'on' : '') + '" data-act="mode" data-mode="exam">' + icon('flag', 15) + '모의고사</button>' +
       '</div>' +
       '<div class="seghint">' + (UI.mode === 'practice'
-        ? '보기를 누르면 바로 정답과 해설이 나와요. 틀린 문항은 자동으로 오답노트에 담겨요.'
+        ? '보기를 누르면 바로 정답과 해설이 나오고, 틀린 문항은 자동으로 오답노트에 담겨요. 모르는 문제는 건너뛰거나 제외할 수 있어요.'
         : '다 풀고 나서 한 번에 채점해요. 문항 수에 맞춰 제한시간이 걸려요.') + '</div>' +
 
       '<div class="togglerow"><div class="tt"><b>타이머</b><span>' + limitTxt + '</span></div>' +
       '<button class="sw' + (UI.timer ? ' on' : '') + '" data-act="timer" aria-label="타이머" aria-pressed="' + (UI.timer ? 'true' : 'false') + '"><i></i></button></div>' +
 
       '<div style="height:2px"></div>' +
-      '<button class="btn primary" data-act="start">' + icon('play', 17) + (UI.mode === 'exam' ? '모의고사 시작' : '학습 시작') + '</button>' +
-      '<div class="tiny muted" style="text-align:center">' + esc(rid === 'random' ? '전체 문항에서 20개를 뽑아요' : rnd.name + ' · ' + rnd.sub) + '</div>' +
+      '<button class="btn primary" data-act="start"' + (n ? '' : ' disabled') + '>' + icon('play', 17) + (UI.mode === 'exam' ? '모의고사 시작' : '학습 시작') + '</button>' +
+      '<div class="tiny muted" style="text-align:center">' + esc(rid === 'random' ? (actTotal > 20 ? '전체 문항에서 20개를 뽑아요' : actTotal + '문항을 섞어서 풀어요') : rnd.name + ' · ' + n + '문항') + (exN ? ' · 제외 ' + exN + '문항' : '') + '</div>' +
 
       '<div class="sect-t" style="margin-top:8px">최근 기록</div>' +
       (hist.length ? '<div class="histlist">' + hist.map(function (h) {
@@ -370,26 +422,58 @@
           '<div class="hs" style="color:' + tone + '">' + h.score + '/' + h.total + '<span style="font-size:11px;color:var(--muted)"> · ' + p + '%</span></div></div>';
       }).join('') + '</div>'
         : '<div class="empty" style="padding:20px 12px"><b>아직 기록이 없어요</b><p>첫 회차를 풀면 점수가 여기에 쌓여요.</p></div>') +
+
+      (exN ? '<div class="sect-t" style="margin-top:8px">제외한 문제</div>' +
+        '<details class="exclacc"><summary>🚫 제외된 문제 ' + exN + '개 · 복구<span class="cv">' + icon('chevron-down', 16) + '</span></summary>' +
+        '<div class="excllist">' + excludedIds(c.id).map(function (qid) {
+          var q = QIDX[c.id][qid]; if (!q) return '';
+          var txt = String(q.stem).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+          if (txt.length > 64) txt = txt.slice(0, 63) + '…';
+          return '<div class="exclitem"><span class="exq">' + esc(txt) + '<span class="exa">' + esc(q.area) + '</span></span>' +
+            '<button class="btn ghost sm" data-act="restore" data-qid="' + qid + '">복구</button></div>';
+        }).join('') + '</div>' +
+        '<div class="exclfoot"><button class="btn ghost sm" data-act="restoreAll">전체 복구 (' + exN + ')</button></div>' +
+        '</details>' : '') +
       '</div></div>';
   }
 
   /* ---------------- 오답노트 */
   function wrongHTML(c) {
-    var w = getWrong(c.id), ids = Object.keys(w).sort(function (a, b) { return w[b].t - w[a].t; });
-    var head = '<div class="whead"><div class="wt"><b>오답 ' + ids.length + '문항</b>' +
-      '<span>틀린 문항은 자동으로 모여요. 맞히면 여기서 뺄 수 있어요.</span></div></div>';
+    var w = getWrong(c.id);
+    var all = Object.keys(w).filter(function (qid) { return !isExcluded(qid) && QIDX[c.id][qid]; })
+      .sort(function (a, b) { return w[b].t - w[a].t; });
+    /* 영역(과목)별 필터 — 오답이 여러 영역에 섞였을 때 한 영역만 모아 풀 수 있다 */
+    var areas = [], areaOf = {};
+    all.forEach(function (qid) {
+      var a = QIDX[c.id][qid].area || '기타';
+      areaOf[qid] = a;
+      if (areas.indexOf(a) < 0) areas.push(a);
+    });
+    var wf = UI.wf[c.id] || '';
+    if (wf && areas.indexOf(wf) < 0) { wf = ''; UI.wf[c.id] = ''; }
+    var ids = wf ? all.filter(function (qid) { return areaOf[qid] === wf; }) : all;
+    var head = '<div class="whead"><div class="wt"><b>오답 ' + ids.length + '문항' + (wf ? ' · ' + esc(wf) : '') + '</b>' +
+      '<span>틀린 문항은 자동으로 모여요. 맞히면 여기서 뺄 수 있고, 문제 탭에서 제외할 수도 있어요.</span></div></div>';
+    var chips = '';
+    if (areas.length > 1) {
+      chips = '<div class="wchips">' +
+        '<button class="wchip' + (wf ? '' : ' on') + '" data-act="wfilter" data-area="">전체 ' + all.length + '</button>' +
+        areas.map(function (a) {
+          var n = all.filter(function (qid) { return areaOf[qid] === a; }).length;
+          return '<button class="wchip' + (wf === a ? ' on' : '') + '" data-act="wfilter" data-area="' + esc(a) + '">' + esc(a) + ' ' + n + '</button>';
+        }).join('') + '</div>';
+    }
 
-    if (!ids.length) {
+    if (!all.length) {
       return '<div class="scroll"><div class="wnote">' + head +
         '<div class="empty"><div class="eicon">' + icon('check-circle', 26) + '</div><b>오답노트가 비었어요</b>' +
         '<p>문제를 틀리면 이곳에 자동으로 담겨요. 복습할 때 여기만 보면 돼요.</p></div></div></div>';
     }
 
-    return '<div class="scroll"><div class="wnote">' + head +
-      '<button class="btn soft sm" data-act="retryWrong">' + icon('refresh', 16) + '오답 ' + ids.length + '문항 다시 풀기</button>' +
+    return '<div class="scroll"><div class="wnote">' + head + chips +
+      '<button class="btn soft sm" data-act="retryWrong">' + icon('refresh', 16) + (wf ? esc(wf) + ' 오답 ' : '오답 ') + ids.length + '문항 다시 풀기</button>' +
       ids.map(function (qid) {
         var q = QIDX[c.id][qid], e = w[qid];
-        if (!q) return '';
         return '<div class="witem">' +
           '<button class="wh" data-act="wopen"><span class="wn">' + (e.n > 1 ? e.n + '번' : '오답') + '</span>' +
           '<span class="wb"><span class="wtxt">' + q.stem + '</span>' +
@@ -399,7 +483,8 @@
             return '<div class="ol' + (i === q.ans ? ' ok' : '') + '"><b>' + CIRC[i] + '</b><span>' + o + '</span></div>';
           }).join('') +
           '<div class="expbox">' + q.exp + '</div>' +
-          '<div class="acts"><button class="btn ghost sm" data-act="wdel" data-qid="' + qid + '">' + icon('trash', 15) + '오답노트에서 빼기</button></div>' +
+          '<div class="acts"><button class="btn ghost sm" data-act="wdel" data-qid="' + qid + '">' + icon('trash', 15) + '오답노트에서 빼기</button>' +
+          '<button class="btn ghost sm" data-act="excludeFromNote" data-qid="' + qid + '">' + icon('x-circle', 15) + '이 문제 제외</button></div>' +
           '</div></div>';
       }).join('') +
       '</div></div>';
@@ -414,13 +499,23 @@
 
   function startSession(certId, roundId, mode, timerOn, retryIds) {
     var c = CERTS[certId], ids, title, limit = 0;
-    if (retryIds) { ids = retryIds.slice(); title = '오답 다시 풀기'; mode = 'practice'; }
-    else if (roundId === 'random') { ids = shuffle(c.questions.map(function (q) { return q.id; })).slice(0, 20); title = '랜덤 20문항'; }
-    else { var r = findRound(c, roundId); ids = r.ids.slice(); title = r.name; }
+    var pool = activeIds(certId);
+    if (retryIds) {
+      ids = retryIds.filter(function (id) { return !isExcluded(id); });
+      title = '오답 다시 풀기'; mode = 'practice';
+    } else if (roundId === 'random') {
+      ids = shuffle(pool).slice(0, 20); title = '랜덤 20문항';
+    } else if (roundId === 'full') {
+      ids = shuffle(pool); title = '전체 문제 풀기';
+    } else {
+      var r = findRound(c, roundId);
+      ids = r.ids.filter(function (id) { return !isExcluded(id); }); title = r.name;
+    }
+    if (!ids.length) { toast('이 회차에는 풀 문제가 없어요 — 제외를 복구해 주세요'); return; }
     if (mode === 'exam' && timerOn) limit = examMinutes(c, ids.length) * 60;
     S.session = {
       certId: certId, roundId: retryIds ? 'wrong' : roundId, mode: mode, title: title,
-      ids: ids, idx: 0, answers: {}, revealed: {}, startedAt: now(), elapsed: 0,
+      ids: ids, idx: 0, answers: {}, revealed: {}, skipped: [], startedAt: now(), elapsed: 0,
       timerOn: !!timerOn, limit: limit, retry: !!retryIds
     };
     save();
@@ -474,11 +569,11 @@
     }
 
     var timer = st.timerOn ? '<div class="timer" id="timer"></div>' : '<div class="tiny muted">' + (i + 1) + '/' + n + '</div>';
+    var modeLabel = (practice ? '즉시 채점' : '모의고사') + (st.roundId === 'full' ? ' · 전체' : '') + (st.retry ? ' · 오답 복습' : '');
 
     return '<div class="screen" style="--accent:' + c.accent + ';--accent2:' + c.accent2 + ';--accent-a:' + c.accent + '1f">' +
       '<header class="appbar"><button class="icon-btn" data-act="exit" aria-label="나가기">' + icon('x', 21) + '</button>' +
-      '<div class="ab-title"><b>' + esc(st.title) + '</b><span>' + (practice ? '즉시 채점' : '모의고사') +
-      (st.retry ? ' · 오답 복습' : '') + '</span></div><div class="spacer"></div>' + timer + '</header>' +
+      '<div class="ab-title"><b>' + esc(st.title) + '</b><span>' + modeLabel + '</span></div><div class="spacer"></div>' + timer + '</header>' +
       '<div class="qbar"><i style="width:' + (i / n * 100) + '%"></i></div>' +
       '<div class="scroll"><div class="pad">' +
       '<div class="qmeta"><span class="qnum">' + (i + 1) + '<span>/' + n + '</span></span>' +
@@ -487,6 +582,10 @@
       '<button class="mini" data-act="numgrid">' + icon('list', 13) + ' 번호</button></div>' +
       '<div class="qstem">' + q.stem + '</div>' +
       '<div class="opts">' + opts + '</div>' + exp +
+      '<div class="qexclrow">' +
+      '<button class="qskip" data-act="skip" type="button" title="정답·오답 기록 없이 다음 문제로">⏭️ 건너뛰기</button>' +
+      '<button class="qexcl" data-act="exclude" type="button" title="이 문제를 출제·오답노트에서 뺀다(문제 탭에서 복구)">🚫 이 문제 제외</button>' +
+      '</div>' +
       '<div style="height:14px"></div></div></div>' +
       '<footer class="qfoot">' + foot + '</footer></div>';
   }
@@ -494,6 +593,10 @@
   function answerOpt(k) {
     var st = S.session; if (!st) return;
     var q = QIDX[st.certId][st.ids[st.idx]], qid = q.id;
+    /* 건너뛰었던 문항을 다시 골랐다면 건너뛰기 기록을 지운다 */
+    if (st.skipped && st.skipped.indexOf(qid) >= 0) {
+      st.skipped = st.skipped.filter(function (x) { return x !== qid; });
+    }
     if (st.mode === 'practice') {
       if (st.revealed[qid]) return;
       st.answers[qid] = k; st.revealed[qid] = true;
@@ -518,17 +621,81 @@
       st.idx++; save(); render();
       var sc = document.querySelector('.scroll'); if (sc) sc.scrollTop = 0;
     } else if (st.mode === 'exam') {
-      var blanks = st.ids.length - Object.keys(st.answers).length;
+      var blanks = unAnsweredCount(st);
       if (blanks > 0) {
         confirmBox('아직 ' + blanks + '문항이 비어 있어요', '비어 있는 문항은 틀린 것으로 채점돼요. 지금 채점할까요?', '채점하기', finish);
       } else finish();
     } else finish();
   }
 
+  /* 아직 답을 고르지 않은 문항 수 — ⏭️ 건너뛴 문항은 빼고 센다 */
+  function unAnsweredCount(st) {
+    var skipped = st.skipped || [];
+    return st.ids.filter(function (qid) {
+      return st.answers[qid] === undefined && skipped.indexOf(qid) < 0;
+    }).length;
+  }
+
+  /* ⏭️ 건너뛰기 — 정답·오답을 기록하지 않고 다음 문제로 넘어간다.
+     진행률·마스터·오답노트·제외 목록 어디에도 남기지 않고, 채점 결과의 푼 문항·정답률에서도 뺀다.
+     이미 답을 골라 해설이 뜬 상태에서는 다음 문제 버튼과 똑같이 동작한다. */
+  function skipQ() {
+    var st = S.session; if (!st) return;
+    var qid = st.ids[st.idx];
+    var answered = st.mode === 'practice' ? !!st.revealed[qid] : st.answers[qid] !== undefined;
+    if (answered) { nextQ(); return; }
+    if (!st.skipped) st.skipped = [];
+    if (st.skipped.indexOf(qid) < 0) st.skipped.push(qid);
+    if (st.idx < st.ids.length - 1) {
+      st.idx++; save(); render();
+      var sc = document.querySelector('.scroll'); if (sc) sc.scrollTop = 0;
+      toast('⏭️ 건너뛰었어요 · 오답노트에 남기지 않아요');
+    } else if (st.mode === 'exam') {
+      /* 모의고사 마지막 문항 — 빈 문항 확인을 거쳐 채점한다 */
+      nextQ();
+    } else {
+      /* 연습 마지막 문항 — 채점으로 넘긴다(전부 건너뛰었으면 기록 없이 복귀 안내는 finish가 한다) */
+      finish();
+    }
+  }
+
+  /* 🚫 이 문제 제외 — 지금 풀던 회차에서 빼고, 이후 출제·오답노트·진도 분모에서도 뺀다.
+     기록은 지우지 않으므로 문제 탭의 제외 목록에서 언제든 복구할 수 있다. */
+  function excludeCurrent() {
+    var st = S.session; if (!st) return;
+    var qid = st.ids[st.idx];
+    if (isExcluded(qid)) { toast('이미 제외된 문제예요'); return; }
+    excludeQuestion(qid);
+    var pos = st.ids.indexOf(qid);
+    if (pos >= 0) st.ids.splice(pos, 1);
+    if (st.skipped) st.skipped = st.skipped.filter(function (x) { return x !== qid; });
+    delete st.answers[qid]; delete st.revealed[qid];
+    if (!st.ids.length) {
+      S.session = null; save(); stopTick();
+      V = { name: 'cert', cert: st.certId, tab: 'quiz' };
+      render(); toast('🚫 제외했어요 · 이 회차에 남은 문항이 없어요');
+      return;
+    }
+    if (st.idx >= st.ids.length) {
+      if (st.mode === 'practice') { save(); finish(); toast('🚫 제외했어요'); return; }
+      st.idx = st.ids.length - 1;
+    }
+    save(); render();
+    toast('🚫 제외했어요 (문제 탭에서 복구 가능)');
+  }
+
   function finish() {
     var st = S.session; if (!st) return;
     var c = CERTS[st.certId], score = 0, areas = {}, wrongIds = [];
-    st.ids.forEach(function (qid) {
+    var skipped = st.skipped || [];
+    var scored = st.ids.filter(function (qid) { return skipped.indexOf(qid) < 0; });
+    if (!scored.length) {
+      S.session = null; RESULT = null; save(); stopTick();
+      V = { name: 'cert', cert: c.id, tab: 'quiz' }; render();
+      toast('모두 건너뛰어 기록을 남기지 않았어요');
+      return;
+    }
+    scored.forEach(function (qid) {
       var q = QIDX[c.id][qid], a = st.answers[qid], ok = (a === q.ans);
       var pa = areas[q.area] || (areas[q.area] = { c: 0, t: 0 });
       pa.t++; if (ok) { pa.c++; score++; } else wrongIds.push(qid);
@@ -536,7 +703,8 @@
       if (!ok && st.mode === 'exam') addWrong(c.id, qid);
     });
     var rec = {
-      cert: c.id, title: st.title, mode: st.mode, score: score, total: st.ids.length,
+      cert: c.id, title: st.title, mode: st.mode, score: score, total: scored.length,
+      skipped: skipped.length,
       ts: now(), secs: elapsedSec(st), areas: areas, roundId: st.roundId
     };
     S.history.unshift(rec);
@@ -610,7 +778,8 @@
       '<div class="rhero"><div class="ringwrap">' + ring(pct, 150, 12, toneColor) +
       '<div class="pct"><b>' + pct + '<small>%</small></b><span>' + r.score + ' / ' + r.total + '문항</span></div></div>' +
       '<div class="rlabel" style="color:' + toneColor + '">' + esc(j.label) + '</div>' +
-      '<div class="rsub">' + esc(j.detail) + '<br>이 회차 ' + r.total + '문항 기준 예상치예요 (실제 시험 ' + c.exam.items + '문항)</div></div>' +
+      '<div class="rsub">' + esc(j.detail) + '<br>이 회차 ' + r.total + '문항 기준 예상치예요 (실제 시험 ' + c.exam.items + '문항)' +
+      (r.skipped ? '<br>⏭️ 건너뛴 ' + r.skipped + '문항은 기록·정답률에서 뺐어요.' : '') + '</div></div>' +
       '<div class="rblocks">' +
       '<div class="card rblock"><div class="rbt">영역별 정답률</div>' + bars + '</div>' +
       '<div class="card rblock"><div class="rbt">이번 회차</div><div class="rstat">' +
@@ -619,7 +788,8 @@
       '<div class="s"><b>' + fmtDur(r.secs) + '</b><i>걸린 시간</i></div></div>' +
       '<div class="tiny muted">' + (r.mode === 'exam'
         ? (r.total - r.score > 0 ? '틀린 ' + (r.total - r.score) + '문항을 오답노트에 담았어요.' : '전부 맞혔어요. 완벽해요!')
-        : (r.total - r.score > 0 ? '틀린 문항은 오답노트에 담겼어요. 복습해 보세요.' : '전부 맞혔어요!')) + '</div></div>' +
+        : (r.total - r.score > 0 ? '틀린 문항은 오답노트에 담겼어요. 복습해 보세요.' : '전부 맞혔어요!')) +
+      (r.skipped ? '<br>⏭️ 건너뛴 ' + r.skipped + '문항은 푼 문항·정답률에 넣지 않았어요.' : '') + '</div></div>' +
       '</div>' +
       '<div class="rfoot">' +
       (RESULT.wrongIds.length ? '<button class="btn primary" data-act="retryMissed">' + icon('refresh', 17) + '틀린 ' + RESULT.wrongIds.length + '문항 다시 풀기</button>' : '') +
@@ -673,7 +843,7 @@
       '</div>' +
 
       '<div class="setgroup"><div class="sgt">앱 정보</div>' +
-      '<div class="setrow"><div class="sl"><b>7과목 · ' + ORDER.reduce(function (n, id) { return n + CERTS[id].questions.length; }, 0) + '문항</b><span>요약 ' + ORDER.reduce(function (n, id) { return n + CERTS[id].summary.length; }, 0) + '장 · 오프라인 동작 · PWA</span></div></div>' +
+      '<div class="setrow"><div class="sl"><b>7과목 · ' + ORDER.reduce(function (n, id) { return n + CERTS[id].questions.length; }, 0) + '문항 · v' + APP_VERSION + '</b><span>요약 ' + ORDER.reduce(function (n, id) { return n + CERTS[id].summary.length; }, 0) + '장 · 제외·건너뛰기·전체 풀기 · 오프라인 동작 · PWA</span></div></div>' +
       '<div class="setrow"><div class="sl"><b>학습 기록 초기화</b><span>진행률·오답노트·목표 체크를 모두 지워요. 되돌릴 수 없어요.</span></div>' +
       '<button class="btn ghost sm" style="width:auto;padding:0 14px;color:var(--no)" data-act="reset">초기화</button></div>' +
       '<div class="setrow"><div class="sl"><b>앱으로 설치</b><span>Chrome 메뉴 → 홈 화면에 추가를 누르면 앱처럼 열려요.</span></div></div>' +
@@ -1034,8 +1204,8 @@
   /* ---------------------------------------------------------------- 백업 */
   function backupData() {
     return {
-      app: 'cert-study-pwa', version: 2, exportedAt: new Date().toISOString(),
-      prog: S.prog, wrong: S.wrong, history: S.history, goal: S.goal,
+      app: 'cert-study-pwa', version: 3, exportedAt: new Date().toISOString(),
+      prog: S.prog, wrong: S.wrong, excluded: S.excluded, history: S.history, goal: S.goal,
       settings: { theme: S.settings.theme, aiModel: S.settings.aiModel, aiOnWrong: S.settings.aiOnWrong }
     };
   }
@@ -1058,6 +1228,7 @@
     confirmBox('백업을 복원할까요?', '지금 기록을 백업 파일의 내용으로 덮어써요. 되돌릴 수 없어요.', '복원', function () {
       S.prog = d.prog || {};
       S.wrong = d.wrong || {};
+      S.excluded = (d.excluded && typeof d.excluded === 'object') ? d.excluded : {};
       S.history = Array.isArray(d.history) ? d.history : [];
       S.goal = d.goal || {};
       if (d.settings) S.settings = Object.assign(defaultSettings(), d.settings);
@@ -1268,6 +1439,37 @@
         break;
       }
 
+      case 'startAll':
+        startSession(V.cert, 'full', 'practice', UI.timer);
+        break;
+
+      case 'skip':
+        skipQ(); break;
+
+      case 'exclude':
+        excludeCurrent(); break;
+
+      case 'restore':
+        if (restoreQuestion(t.getAttribute('data-qid'))) {
+          toast('복구했어요 — 다시 출제·오답노트에 들어요'); render();
+        }
+        break;
+
+      case 'restoreAll': {
+        var rn = restoreAllExcluded(V.cert);
+        toast('제외 ' + rn + '문항을 모두 복구했어요'); render();
+        break;
+      }
+
+      case 'wfilter':
+        UI.wf[V.cert] = t.getAttribute('data-area') || '';
+        render(); break;
+
+      case 'excludeFromNote':
+        excludeQuestion(t.getAttribute('data-qid'));
+        toast('🚫 제외했어요 (문제 탭에서 복구 가능)');
+        render(); break;
+
       case 'resume': {
         if (!S.session) { render(); break; }
         var st = S.session;
@@ -1278,8 +1480,12 @@
       }
 
       case 'retryWrong': {
-        var ids = Object.keys(getWrong(V.cert));
-        if (!ids.length) break;
+        var wf = UI.wf[V.cert] || '';
+        var ids = Object.keys(getWrong(V.cert)).filter(function (qid) {
+          if (isExcluded(qid) || !QIDX[V.cert][qid]) return false;
+          return !wf || (QIDX[V.cert][qid].area || '기타') === wf;
+        });
+        if (!ids.length) { toast('다시 풀 오답이 없어요'); break; }
         startSession(V.cert, 'wrong', 'practice', UI.timer, shuffle(ids));
         break;
       }
@@ -1403,7 +1609,8 @@
     var st = S.session; if (!st) return;
     var total = st.ids.length;
     var cells = st.ids.map(function (qid, i) {
-      var cls = i === st.idx ? 'cur' : (st.answers[qid] !== undefined ? 'done' : '');
+      var skipped = (st.skipped || []).indexOf(qid) >= 0 && st.answers[qid] === undefined;
+      var cls = i === st.idx ? 'cur' : (st.answers[qid] !== undefined ? 'done' : (skipped ? 'skipm' : ''));
       if (st.mode === 'practice' && st.revealed[qid] && st.answers[qid] !== QIDX[st.certId][qid].ans) cls = 'wrongm';
       return '<button class="' + cls + '" data-act="jump" data-i="' + i + '">' + (i + 1) + '</button>';
     }).join('');
@@ -1411,7 +1618,8 @@
       '<div class="numgrid">' + cells + '</div>' +
       '<div class="legend"><span><i style="background:var(--accent-a)"></i>푼 문항</span>' +
       '<span><i style="background:var(--no-a)"></i>틀린 문항</span>' +
-      '<span><i style="background:var(--line)"></i>안 푼 문항</span></div>');
+      '<span><i style="background:var(--line)"></i>안 푼 문항</span>' +
+      '<span><i style="background:var(--card2);border:1px dashed var(--muted)"></i>건너뛴 문항</span></div>');
   }
 
   /* ---------------------------------------------------------------- 시작 */
