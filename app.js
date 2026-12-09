@@ -56,7 +56,7 @@
   var S = load();
   if (MODEL_MIGRATED) save();
   var UI = { q: '', round: {}, wf: {}, mode: 'practice', timer: true };
-  var APP_VERSION = '2.0';
+  var APP_VERSION = '2.1';
   var V = { name: 'home' };
   var RESULT = null;
   var AIQ = null;          /* 현재 화면에 띄운 AI 변형 문항 */
@@ -113,6 +113,19 @@
   function activeIds(certId) {
     var ex = getExcluded();
     return CERTS[certId].questions.filter(function (q) { return !ex[q.id]; }).map(function (q) { return q.id; });
+  }
+  /* 파트(area)별 문항 수 — 데이터에 처음 나온 순서 그대로.
+     total은 전체 문항, active는 제외되지 않아 지금 풀 수 있는 문항. */
+  function areaParts(certId) {
+    var ex = getExcluded(), list = [], map = {};
+    CERTS[certId].questions.forEach(function (q) {
+      var a = q.area || '기타';
+      var p = map[a];
+      if (!p) { p = map[a] = { area: a, total: 0, active: 0 }; list.push(p); }
+      p.total++;
+      if (!ex[q.id]) p.active++;
+    });
+    return list;
   }
 
   function stat(id) {
@@ -374,6 +387,7 @@
   }
 
   function quizSetupHTML(c) {
+    var parts = areaParts(c.id);
     var rid = UI.round[c.id] || c.rounds[0].id;
     var rnd = findRound(c, rid);
     var act = activeIds(c.id), actTotal = act.length, exN = excludedIds(c.id).length;
@@ -392,6 +406,17 @@
       '<span class="ft"><b>전체 문제 풀기' + (actTotal ? ' · ' + actTotal + '문항' : '') + '</b>' +
       '<span>' + (actTotal ? '회차·랜덤 제한 없이 이 과목 전 문항을 섞어서 한 번에 풀어요' : '이 과목에 풀 수 있는 문항이 없어요 — 제외를 복구해 주세요') + '</span></span>' +
       icon('chevron-right', 18) + '</button>' +
+
+      (parts.length > 1 ? '<div class="sect-t">파트별 풀기</div>' +
+        '<div class="seghint">파트를 누르면 그 영역 문항만 모아 바로 시작해요. 고른 풀이 모드와 타이머가 그대로 적용돼요.</div>' +
+        '<div class="partlist">' + parts.map(function (p) {
+          return '<button class="part" data-act="part" data-area="' + esc(p.area) + '"' + (p.active ? '' : ' disabled') +
+            ' title="' + esc(p.active ? p.area + ' ' + p.active + '문항 풀기' : '이 파트는 모든 문항이 제외되어 있어요 — 문제 탭 아래에서 복구할 수 있어요') + '">' +
+            '<span class="pn">' + esc(p.area) + '</span>' +
+            '<span class="pc"' + (p.active ? '' : ' style="color:var(--muted)"') + '>' +
+            (p.active ? p.active + '문항' + (p.active < p.total ? ' <i>/' + p.total + '</i>' : '') : '제외됨') + '</span>' +
+            icon('chevron-right', 17) + '</button>';
+        }).join('') + '</div>' : '') +
 
       '<div class="sect-t">회차 선택</div>' +
       '<div class="chips">' +
@@ -513,6 +538,11 @@
       ids = shuffle(pool).slice(0, 20); title = '랜덤 20문항';
     } else if (roundId === 'full') {
       ids = shuffle(pool); title = '전체 문제 풀기';
+    } else if (roundId.indexOf('area:') === 0) {
+      /* 파트별 풀기 — 그 영역(area) 문항만, 교재 순서 그대로 */
+      var areaName = roundId.slice(5);
+      ids = pool.filter(function (id) { return (QIDX[certId][id].area || '기타') === areaName; });
+      title = areaName;
     } else {
       var r = findRound(c, roundId);
       ids = r.ids.filter(function (id) { return !isExcluded(id); }); title = r.name;
@@ -575,7 +605,8 @@
     }
 
     var timer = st.timerOn ? '<div class="timer" id="timer"></div>' : '<div class="tiny muted">' + (i + 1) + '/' + n + '</div>';
-    var modeLabel = (practice ? '즉시 채점' : '모의고사') + (st.roundId === 'full' ? ' · 전체' : '') + (st.retry ? ' · 오답 복습' : '');
+    var modeLabel = (practice ? '즉시 채점' : '모의고사') + (st.roundId === 'full' ? ' · 전체' : '') +
+      (st.roundId && String(st.roundId).indexOf('area:') === 0 ? ' · 파트' : '') + (st.retry ? ' · 오답 복습' : '');
 
     return '<div class="screen" style="--accent:' + c.accent + ';--accent2:' + c.accent2 + ';--accent-a:' + c.accent + '1f">' +
       '<header class="appbar"><button class="icon-btn" data-act="exit" aria-label="나가기">' + icon('x', 21) + '</button>' +
@@ -849,7 +880,7 @@
       '</div>' +
 
       '<div class="setgroup"><div class="sgt">앱 정보</div>' +
-      '<div class="setrow"><div class="sl"><b>7과목 · ' + ORDER.reduce(function (n, id) { return n + CERTS[id].questions.length; }, 0) + '문항 · v' + APP_VERSION + '</b><span>요약 ' + ORDER.reduce(function (n, id) { return n + CERTS[id].summary.length; }, 0) + '장 · 제외·건너뛰기·전체 풀기 · 오프라인 동작 · PWA</span></div></div>' +
+      '<div class="setrow"><div class="sl"><b>7과목 · ' + ORDER.reduce(function (n, id) { return n + CERTS[id].questions.length; }, 0) + '문항 · v' + APP_VERSION + '</b><span>요약 ' + ORDER.reduce(function (n, id) { return n + CERTS[id].summary.length; }, 0) + '장 · 파트별·전체 풀기 · 제외·건너뛰기 · 오프라인 · PWA</span></div></div>' +
       '<div class="setrow"><div class="sl"><b>학습 기록 초기화</b><span>진행률·오답노트·목표 체크를 모두 지워요. 되돌릴 수 없어요.</span></div>' +
       '<button class="btn ghost sm" style="width:auto;padding:0 14px;color:var(--no)" data-act="reset">초기화</button></div>' +
       '<div class="setrow"><div class="sl"><b>앱으로 설치</b><span>Chrome 메뉴 → 홈 화면에 추가를 누르면 앱처럼 열려요.</span></div></div>' +
@@ -1448,6 +1479,13 @@
       case 'startAll':
         startSession(V.cert, 'full', 'practice', UI.timer);
         break;
+
+      case 'part': {
+        var pa = t.getAttribute('data-area') || '';
+        if (!pa) break;
+        startSession(V.cert, 'area:' + pa, UI.mode, UI.timer);
+        break;
+      }
 
       case 'skip':
         skipQ(); break;

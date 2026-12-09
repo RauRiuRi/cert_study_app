@@ -226,6 +226,16 @@ html[data-theme="light"] mark{background:#FFE27A;color:#111}
 .chip.on b{color:var(--accent)}
 .chip.on span{color:var(--accent);opacity:.8}
 .chip[disabled]{opacity:.45}
+/* 파트별 풀기 — 영역(area) 문항만 모아 바로 시작 */
+.partlist{display:flex;flex-direction:column;gap:7px}
+.part{display:flex;align-items:center;gap:10px;padding:11px 13px;border-radius:13px;border:1.5px solid var(--line);background:var(--card);text-align:left;width:100%}
+.part .pn{flex:1;min-width:0;font-size:13.5px;font-weight:700;letter-spacing:-.3px;line-height:1.35;word-break:keep-all;color:var(--text)}
+.part .pc{flex:none;font-size:11.5px;font-weight:800;color:var(--accent);background:var(--accent-a);border-radius:99px;padding:4px 10px;white-space:nowrap}
+.part .pc i{font-style:normal;font-weight:700;opacity:.6;font-size:10.5px}
+.part > svg{color:var(--muted);flex:none}
+.part:active{transform:scale(.99)}
+.part[disabled]{opacity:.45}
+.part[disabled] .pn{text-decoration:line-through}
 /* 전체 문제 풀기 카드 */
 .fullcard{display:flex;align-items:center;gap:12px;padding:14px 15px;border-radius:16px;text-align:left;width:100%;
   background:radial-gradient(120% 140% at 0% 0%, var(--accent-a), transparent 62%), var(--card);
