@@ -23,7 +23,7 @@
     return { theme: 'auto', aiModel: 'gemini-3.5-flash-lite', aiOnWrong: true };
   }
   function blank() {
-    return { v: 3, prog: {}, wrong: {}, excluded: {}, history: [], ui: { tab: {} }, session: null, settings: defaultSettings(), goal: {} };
+    return { v: 3, prog: {}, wrong: {}, excluded: {}, history: [], ui: { tab: {}, round: {} }, session: null, settings: defaultSettings(), goal: {} };
   }
   function load() {
     try {
@@ -35,6 +35,7 @@
       b.prog = s.prog || {}; b.wrong = s.wrong || {}; b.history = s.history || [];
       b.excluded = (s.excluded && typeof s.excluded === 'object') ? s.excluded : {};
       b.ui = s.ui || { tab: {} }; if (!b.ui.tab) b.ui.tab = {};
+      if (!b.ui.round || typeof b.ui.round !== 'object') b.ui.round = {};
       b.session = s.session || null;
       /* 제외된 문항은 이어 풀기 목록에서도 뺀다(제외 뒤에 이어 풀기를 눌러도 다시 나오지 않게) */
       if (b.session && b.session.ids && b.session.ids.length) {
@@ -55,8 +56,8 @@
   })();
   var S = load();
   if (MODEL_MIGRATED) save();
-  var UI = { q: '', round: {}, wf: {}, mode: 'practice', timer: true };
-  var APP_VERSION = '2.1';
+  var UI = { q: '', round: Object.assign({}, (S.ui && S.ui.round) || {}), wf: {}, mode: 'practice', timer: true };
+  var APP_VERSION = '2.2';
   var V = { name: 'home' };
   var RESULT = null;
   var AIQ = null;          /* 현재 화면에 띄운 AI 변형 문항 */
@@ -386,15 +387,31 @@
     return Math.max(3, Math.round(per * n));
   }
 
+  function roundHint(c) {
+    /* 회차 구성이 실제로 어떻게 나뉘는지 그대로 안내한다(오해 방지) */
+    var examRounds = c.rounds.filter(function (r) { return /^r\d+$/.test(r.id); });
+    if (examRounds.length > 1) return '회차끼리 문항이 겹치지 않아요 — 1회차에서 본 문제는 2회차에 나오지 않아요. 고른 회차는 앱을 다시 열어도 유지돼요.';
+    if (c.rounds.length > 1) return '‘전체 1회분’은 이 과목 전 문항을, 과목별 회차는 그 과목 문항만 모아 출제해요(전체와 과목 회차는 겹치는 게 정상이에요).';
+    return '';
+  }
+
   function quizSetupHTML(c) {
     var parts = areaParts(c.id);
     var rid = UI.round[c.id] || c.rounds[0].id;
     var rnd = findRound(c, rid);
     var act = activeIds(c.id), actTotal = act.length, exN = excludedIds(c.id).length;
     var roundCount = function (r) { return r.ids.filter(function (qid) { return !isExcluded(qid); }).length; };
+    var seenSet = (S.prog[c.id] && S.prog[c.id].seen) || {};
+    var roundDone = function (r) { return r.ids.filter(function (qid) { return !isExcluded(qid) && seenSet[qid] && seenSet[qid].n; }).length; };
+    var roundScore = function (r) {
+      for (var i = 0; i < S.history.length; i++) if (S.history[i].cert === c.id && S.history[i].title === r.name) return S.history[i];
+      return null;
+    };
     var hist = S.history.filter(function (h) { return h.cert === c.id; }).slice(0, 4);
     var ses = S.session && S.session.certId === c.id ? S.session : null;
     var n = rid === 'random' ? Math.min(20, actTotal) : roundCount(rnd);
+    var curDone = rid === 'random' ? 0 : roundDone(rnd);
+    var allDone = curDone > 0 && curDone >= n;
     var limitTxt = UI.timer ? (UI.mode === 'exam' ? '모의고사 약 ' + examMinutes(c, n) + '분 카운트다운' : '경과 시간 표시') : '타이머 꺼짐';
 
     return '<div class="scroll"><div class="qsetup">' +
@@ -422,11 +439,14 @@
       '<div class="chips">' +
       c.rounds.map(function (r) {
         var rc = roundCount(r);
+        var done = roundDone(r), pct = rc ? Math.round(done / rc * 100) : 0;
+        var tag = !rc ? '제외됨' : (pct >= 100 ? rc + '문항 · 완료' : (done ? rc + '문항 · ' + pct + '%' : rc + '문항'));
         return '<button class="chip' + (r.id === rid ? ' on' : '') + '" data-act="round" data-round="' + r.id + '"' + (rc ? '' : ' disabled') + '>' +
-          '<b>' + esc(r.name) + '</b><span>' + (rc ? rc + '문항' : '제외됨') + '</span></button>';
+          '<b>' + esc(r.name) + '</b><span>' + tag + '</span></button>';
       }).join('') +
       '<button class="chip' + (rid === 'random' ? ' on' : '') + '" data-act="round" data-round="random"' + (actTotal ? '' : ' disabled') + '><b>랜덤 20</b><span>' + (actTotal > 20 ? '전체에서 추첨' : actTotal + '문항 전체') + '</span></button>' +
       '</div>' +
+      (roundHint(c) ? '<div class="seghint">' + roundHint(c) + '</div>' : '') +
 
       '<div class="sect-t">풀이 모드</div>' +
       '<div class="seg">' +
@@ -441,8 +461,10 @@
       '<button class="sw' + (UI.timer ? ' on' : '') + '" data-act="timer" aria-label="타이머" aria-pressed="' + (UI.timer ? 'true' : 'false') + '"><i></i></button></div>' +
 
       '<div style="height:2px"></div>' +
-      '<button class="btn primary" data-act="start"' + (n ? '' : ' disabled') + '>' + icon('play', 17) + (UI.mode === 'exam' ? '모의고사 시작' : '학습 시작') + '</button>' +
-      '<div class="tiny muted" style="text-align:center">' + esc(rid === 'random' ? (actTotal > 20 ? '전체 문항에서 20개를 뽑아요' : actTotal + '문항을 섞어서 풀어요') : rnd.name + ' · ' + n + '문항') + (exN ? ' · 제외 ' + exN + '문항' : '') + '</div>' +
+      '<button class="btn primary" data-act="start"' + (n ? '' : ' disabled') + '>' + icon('play', 17) + (UI.mode === 'exam' ? (allDone ? '모의고사 다시 풀기' : '모의고사 시작') : (allDone ? '다시 풀기' : '학습 시작')) + '</button>' +
+      '<div class="tiny muted" style="text-align:center">' + esc(rid === 'random' ? (actTotal > 20 ? '전체 문항에서 20개를 뽑아요' : actTotal + '문항을 섞어서 풀어요') : rnd.name + ' · ' + n + '문항') +
+      (function () { var h = rid === 'random' ? null : roundScore(rnd); return h ? ' · 최근 ' + h.score + '/' + h.total + ' (' + Math.round(h.score / h.total * 100) + '%)' : ''; })() +
+      (exN ? ' · 제외 ' + exN + '문항' : '') + '</div>' +
 
       '<div class="sect-t" style="margin-top:8px">최근 기록</div>' +
       (hist.length ? '<div class="histlist">' + hist.map(function (h) {
@@ -1461,6 +1483,9 @@
 
       case 'round':
         UI.round[V.cert] = t.getAttribute('data-round');
+        if (!S.ui.round) S.ui.round = {};
+        S.ui.round[V.cert] = UI.round[V.cert];   /* 앱을 다시 열어도 고른 회차가 유지되게 저장 */
+        save();
         render(); break;
 
       case 'mode':
