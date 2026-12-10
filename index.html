@@ -250,6 +250,21 @@ html[data-theme="light"] mark{background:#FFE27A;color:#111}
 .seg button{flex:1;height:42px;border-radius:11px;font-size:13.5px;font-weight:700;color:var(--muted);display:flex;align-items:center;justify-content:center;gap:5px;text-align:center}
 .seg button.on{background:var(--card);color:var(--text);box-shadow:0 2px 8px -4px rgba(16,24,40,.3)}
 .seghint{font-size:12px;color:var(--muted);line-height:1.55;padding:0 4px}
+/* AI 새 40문항 */
+.ai40btn{display:flex;align-items:center;gap:11px;padding:12px 14px;border-radius:14px;text-align:left;width:100%;
+  background:linear-gradient(120% 140% at 0% 0%, var(--accent-a), transparent 65%),var(--card);
+  border:1.5px dashed var(--accent)}
+.ai40btn .ai40i{width:32px;height:32px;border-radius:10px;background:var(--accent);color:#fff;display:grid;place-items:center;flex:none}
+.ai40btn .ai40t{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.ai40btn .ai40t b{font-size:14px;font-weight:800;letter-spacing:-.3px;color:var(--accent)}
+.ai40btn .ai40t span{font-size:11.5px;color:var(--muted);line-height:1.45}
+.ai40btn > svg{color:var(--muted);flex:none}
+.ai40btn.needkey{border-style:solid}
+.aibar{height:7px;border-radius:99px;background:var(--line);overflow:hidden;margin:12px 0 8px}
+.aibar i{display:block;height:100%;background:var(--accent);border-radius:99px;transition:width .35s ease}
+.aiprog{display:flex;align-items:baseline;gap:8px}
+.aiprog b{font-size:18px;font-weight:800;color:var(--accent)}
+.aiprog span{font-size:12.5px;color:var(--muted)}
 .togglerow{display:flex;align-items:center;gap:12px;padding:13px 14px;background:var(--card);border:1px solid var(--line);border-radius:14px}
 .togglerow .tt{flex:1;display:flex;flex-direction:column;gap:2px;min-width:0}
 .togglerow .tt b{font-size:14px;font-weight:700}

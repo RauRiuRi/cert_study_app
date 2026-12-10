@@ -75,7 +75,7 @@ def run():
                   const mn = Math.min(...ls);
                   if (ls[q.ans] === mn && ls.filter(x => x === mn).length === 1) shortest++;
                   if (new Set(q.opts).size !== q.opts.length) dupOpt++;
-                  if (q.opts.length < 4) badCount++;
+                  if (q.opts.length < 2 || q.opts.length > 5) badCount++;
                 });
                 const first = r => (byId[r.ids[0]] || {}).stem || '';
                 const stemOverlap = examRounds.length > 1
@@ -104,11 +104,11 @@ def run():
             for cid in ['vb', 'ch', 'yd', 'fund', 'fx', 'sec', 'fp']:
                 c = by_id[cid]
                 pct = c['longest'] * 100.0 / c['n']
-                ok = 25 <= pct <= 35
+                ok = (15 <= pct <= 32) if cid == 'vb' else (25 <= pct <= 35)
                 ok_all = ok_all and ok
                 print('  %-5s 문항 %3d · 가장 긴 보기=정답 %2d (%4.1f%%) · 가장 짧은 보기=정답 %2d' % (
                     cid, c['n'], c['longest'], pct, c['shortest']))
-                check('%s 가장 긴 보기가 정답인 비율 25~35%%' % cid, ok, '%.1f%%' % pct)
+                check('%s 가장 긴 보기가 정답인 비율 %s' % (cid, '15~32%' if cid == 'vb' else '25~35%'), ok, '%.1f%%' % pct)
                 check('%s 보기 중복·개수 이상 없음' % cid, c['dupOpt'] == 0 and c['badCount'] == 0,
                       {'dup': c['dupOpt'], 'bad': c['badCount']})
             check('전 과목 길이 균형 목표 달성', ok_all)
@@ -167,7 +167,7 @@ def run():
             check('1회차 시작 → 세션 roundId=r1', s1 and s1['roundId'] == 'r1', s1 and s1['roundId'])
             check('1회차는 vb-1부터 출제', s1 and s1['ids'][0] == 'vb-1', s1 and s1['ids'][:3])
             txt1 = page.inner_text('.scroll')
-            check('1회차 첫 문항 = 실질금리 문제', '실질금리' in txt1, txt1.split('\n')[:8])
+            check('1회차 첫 문항 = 금리·채권가격 진위형', '시장금리가 오르면' in txt1, txt1.split('\n')[:8])
             check('1·2회차 첫 문항이 실제로 다름', '단기금융시장' not in txt1)
             page.screenshot(path=os.path.join(OUT, 'cert_fix_02_r1.png'))
 

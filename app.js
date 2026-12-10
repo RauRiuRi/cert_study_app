@@ -23,7 +23,7 @@
     return { theme: 'auto', aiModel: 'gemini-3.5-flash-lite', aiOnWrong: true };
   }
   function blank() {
-    return { v: 3, prog: {}, wrong: {}, excluded: {}, history: [], ui: { tab: {}, round: {} }, session: null, settings: defaultSettings(), goal: {} };
+    return { v: 3, prog: {}, wrong: {}, excluded: {}, history: [], ui: { tab: {}, round: {} }, session: null, settings: defaultSettings(), goal: {}, ai40: {} };
   }
   function load() {
     try {
@@ -47,6 +47,7 @@
       /* 옛 모델명이 남아 있으면 현행 기본 모델로 조용히 이전 */
       if (AI_MODELS.indexOf(b.settings.aiModel) < 0) { b.settings.aiModel = AI_MODELS[0]; MODEL_MIGRATED = true; }
       b.goal = s.goal || {};
+      b.ai40 = (s.ai40 && typeof s.ai40 === 'object') ? s.ai40 : {};
       return b;
     } catch (e) { return blank(); }
   }
@@ -56,8 +57,28 @@
   })();
   var S = load();
   if (MODEL_MIGRATED) save();
+  /* AI 새 40문항 — 저장한 세트의 문항을 조회 인덱스에 올린다(문제풀이·해설·오답 보기가 같은 경로를 쓴다) */
+  function ai40Set(certId) {
+    var s = S.ai40 && S.ai40[certId];
+    if (!s || !s.questions || !s.questions.length) return null;
+    return s;
+  }
+  function registerAi40() {
+    if (!S.ai40) return;
+    Object.keys(S.ai40).forEach(function (cid) {
+      var set = S.ai40[cid];
+      if (!set || !set.questions || !QIDX[cid]) return;
+      set.questions.forEach(function (q) {
+        if (!q || !q.id) return;
+        q.ai = true;
+        if (!q.area) q.area = 'AI 출제';
+        QIDX[cid][q.id] = q;
+      });
+    });
+  }
+  registerAi40();
   var UI = { q: '', round: Object.assign({}, (S.ui && S.ui.round) || {}), wf: {}, mode: 'practice', timer: true };
-  var APP_VERSION = '2.2';
+  var APP_VERSION = '2.3';
   var V = { name: 'home' };
   var RESULT = null;
   var AIQ = null;          /* 현재 화면에 띄운 AI 변형 문항 */
@@ -116,10 +137,13 @@
     return CERTS[certId].questions.filter(function (q) { return !ex[q.id]; }).map(function (q) { return q.id; });
   }
   /* 파트(area)별 문항 수 — 데이터에 처음 나온 순서 그대로.
-     total은 전체 문항, active는 제외되지 않아 지금 풀 수 있는 문항. */
-  function areaParts(certId) {
-    var ex = getExcluded(), list = [], map = {};
+     roundIds를 주면 그 회차에 속한 문항만 센다(회차 선택과 파트별 풀기 연동).
+     total은 그 범위의 문항, active는 제외되지 않아 지금 풀 수 있는 문항. */
+  function areaParts(certId, roundIds) {
+    var ex = getExcluded(), list = [], map = {}, only = null;
+    if (roundIds) { only = {}; roundIds.forEach(function (id) { only[id] = 1; }); }
     CERTS[certId].questions.forEach(function (q) {
+      if (only && !only[q.id]) return;
       var a = q.area || '기타';
       var p = map[a];
       if (!p) { p = map[a] = { area: a, total: 0, active: 0 }; list.push(p); }
@@ -396,8 +420,12 @@
   }
 
   function quizSetupHTML(c) {
-    var parts = areaParts(c.id);
     var rid = UI.round[c.id] || c.rounds[0].id;
+    var examRounds = c.rounds.filter(function (r) { return /^r\d+$/.test(r.id); });
+    /* 회차 선택과 파트별 풀기 연동 — 고른 회차가 있으면 그 회차 문항만 파트에 보여 준다.
+       랜덤 20이거나 회차가 하나뿐인 과목이면 전체 문항 기준으로 보여 준다. */
+    var partRound = (rid !== 'random' && examRounds.length > 1) ? findRound(c, rid) : null;
+    var parts = areaParts(c.id, partRound ? partRound.ids : null);
     var rnd = findRound(c, rid);
     var act = activeIds(c.id), actTotal = act.length, exN = excludedIds(c.id).length;
     var roundCount = function (r) { return r.ids.filter(function (qid) { return !isExcluded(qid); }).length; };
@@ -424,17 +452,6 @@
       '<span>' + (actTotal ? '회차·랜덤 제한 없이 이 과목 전 문항을 섞어서 한 번에 풀어요' : '이 과목에 풀 수 있는 문항이 없어요 — 제외를 복구해 주세요') + '</span></span>' +
       icon('chevron-right', 18) + '</button>' +
 
-      (parts.length > 1 ? '<div class="sect-t">파트별 풀기</div>' +
-        '<div class="seghint">파트를 누르면 그 영역 문항만 모아 바로 시작해요. 고른 풀이 모드와 타이머가 그대로 적용돼요.</div>' +
-        '<div class="partlist">' + parts.map(function (p) {
-          return '<button class="part" data-act="part" data-area="' + esc(p.area) + '"' + (p.active ? '' : ' disabled') +
-            ' title="' + esc(p.active ? p.area + ' ' + p.active + '문항 풀기' : '이 파트는 모든 문항이 제외되어 있어요 — 문제 탭 아래에서 복구할 수 있어요') + '">' +
-            '<span class="pn">' + esc(p.area) + '</span>' +
-            '<span class="pc"' + (p.active ? '' : ' style="color:var(--muted)"') + '>' +
-            (p.active ? p.active + '문항' + (p.active < p.total ? ' <i>/' + p.total + '</i>' : '') : '제외됨') + '</span>' +
-            icon('chevron-right', 17) + '</button>';
-        }).join('') + '</div>' : '') +
-
       '<div class="sect-t">회차 선택</div>' +
       '<div class="chips">' +
       c.rounds.map(function (r) {
@@ -448,6 +465,19 @@
       '</div>' +
       (roundHint(c) ? '<div class="seghint">' + roundHint(c) + '</div>' : '') +
 
+      (parts.length > 1 ? '<div class="sect-t">파트별 풀기' + (partRound ? ' · ' + esc(partRound.name) : '') + '</div>' +
+        '<div class="seghint">' + (partRound
+          ? esc(partRound.name) + ' 문항만 파트별로 모았어요. 위에서 회차를 바꾸면 파트 구성도 같이 바뀌어요.'
+          : '파트를 누르면 그 영역 문항만 모아 바로 시작해요. 고른 풀이 모드와 타이머가 그대로 적용돼요.') + '</div>' +
+        '<div class="partlist">' + parts.map(function (p) {
+          return '<button class="part" data-act="part" data-area="' + esc(p.area) + '" data-round="' + esc(partRound ? partRound.id : '') + '"' + (p.active ? '' : ' disabled') +
+            ' title="' + esc(p.active ? p.area + ' ' + p.active + '문항 풀기' : '이 파트는 모든 문항이 제외되어 있어요 — 문제 탭 아래에서 복구할 수 있어요') + '">' +
+            '<span class="pn">' + esc(p.area) + '</span>' +
+            '<span class="pc"' + (p.active ? '' : ' style="color:var(--muted)"') + '>' +
+            (p.active ? p.active + '문항' + (p.active < p.total ? ' <i>/' + p.total + '</i>' : '') : '제외됨') + '</span>' +
+            icon('chevron-right', 17) + '</button>';
+        }).join('') + '</div>' : '') +
+
       '<div class="sect-t">풀이 모드</div>' +
       '<div class="seg">' +
       '<button class="' + (UI.mode === 'practice' ? 'on' : '') + '" data-act="mode" data-mode="practice">' + icon('sparkle', 15) + '즉시 채점</button>' +
@@ -456,6 +486,13 @@
       '<div class="seghint">' + (UI.mode === 'practice'
         ? '보기를 누르면 바로 정답과 해설이 나오고, 틀린 문항은 자동으로 오답노트에 담겨요. 모르는 문제는 건너뛰거나 제외할 수 있어요.'
         : '다 풀고 나서 한 번에 채점해요. 문항 수에 맞춰 제한시간이 걸려요.') + '</div>' +
+
+      '<button class="ai40btn' + (aiKeyPresent() ? '' : ' needkey') + '" data-act="ai40">' +
+      '<span class="ai40i">' + icon('sparkle', 17) + '</span>' +
+      '<span class="ai40t"><b>AI 새 40문항</b><span>' + (ai40Set(c.id)
+        ? '지난 AI 문제 ' + ai40Set(c.id).questions.length + '문항 · 다시 만들면 새 문제로 바뀌어요'
+        : '요약을 읽고 Gemini가 이 과목 새 40문항을 만들어 바로 풀어요') + '</span></span>' +
+      icon('chevron-right', 18) + '</button>' +
 
       '<div class="togglerow"><div class="tt"><b>타이머</b><span>' + limitTxt + '</span></div>' +
       '<button class="sw' + (UI.timer ? ' on' : '') + '" data-act="timer" aria-label="타이머" aria-pressed="' + (UI.timer ? 'true' : 'false') + '"><i></i></button></div>' +
@@ -550,8 +587,8 @@
     return s < 0 ? 0 : s;
   }
 
-  function startSession(certId, roundId, mode, timerOn, retryIds) {
-    var c = CERTS[certId], ids, title, limit = 0;
+  function startSession(certId, roundId, mode, timerOn, retryIds, areaRoundId) {
+    var c = CERTS[certId], ids, title, limit = 0, ai40 = false, roundNote = '';
     var pool = activeIds(certId);
     if (retryIds) {
       ids = retryIds.filter(function (id) { return !isExcluded(id); });
@@ -560,10 +597,25 @@
       ids = shuffle(pool).slice(0, 20); title = '랜덤 20문항';
     } else if (roundId === 'full') {
       ids = shuffle(pool); title = '전체 문제 풀기';
+    } else if (roundId === 'ai40') {
+      var set = ai40Set(certId);
+      if (!set || !set.questions.length) { toast('AI 문제가 없어요 — AI 새 40문항으로 다시 만들어 주세요'); return; }
+      ids = set.questions.map(function (q) { return q.id; });
+      title = 'AI 새 40문항'; ai40 = true;
     } else if (roundId.indexOf('area:') === 0) {
-      /* 파트별 풀기 — 그 영역(area) 문항만, 교재 순서 그대로 */
+      /* 파트별 풀기 — 그 영역(area) 문항만, 교재 순서 그대로.
+         회차를 고른 상태에서 들어왔으면 그 회차 문항으로 한 번 더 좁힌다. */
       var areaName = roundId.slice(5);
-      ids = pool.filter(function (id) { return (QIDX[certId][id].area || '기타') === areaName; });
+      var only = null;
+      if (areaRoundId) {
+        var ar = findRound(c, areaRoundId);
+        only = {}; ar.ids.forEach(function (id) { only[id] = 1; });
+        roundNote = ar.name;
+      }
+      ids = pool.filter(function (id) {
+        if (only && !only[id]) return false;
+        return (QIDX[certId][id].area || '기타') === areaName;
+      });
       title = areaName;
     } else {
       var r = findRound(c, roundId);
@@ -574,7 +626,7 @@
     S.session = {
       certId: certId, roundId: retryIds ? 'wrong' : roundId, mode: mode, title: title,
       ids: ids, idx: 0, answers: {}, revealed: {}, skipped: [], startedAt: now(), elapsed: 0,
-      timerOn: !!timerOn, limit: limit, retry: !!retryIds
+      timerOn: !!timerOn, limit: limit, retry: !!retryIds, ai40: ai40, roundNote: roundNote
     };
     save();
     V = { name: 'quiz' };
@@ -628,7 +680,8 @@
 
     var timer = st.timerOn ? '<div class="timer" id="timer"></div>' : '<div class="tiny muted">' + (i + 1) + '/' + n + '</div>';
     var modeLabel = (practice ? '즉시 채점' : '모의고사') + (st.roundId === 'full' ? ' · 전체' : '') +
-      (st.roundId && String(st.roundId).indexOf('area:') === 0 ? ' · 파트' : '') + (st.retry ? ' · 오답 복습' : '');
+      (st.roundId && String(st.roundId).indexOf('area:') === 0 ? ' · 파트' + (st.roundNote ? ' ' + st.roundNote : '') : '') +
+      (st.ai40 ? ' · AI 생성' : '') + (st.retry ? ' · 오답 복습' : '');
 
     return '<div class="screen" style="--accent:' + c.accent + ';--accent2:' + c.accent2 + ';--accent-a:' + c.accent + '1f">' +
       '<header class="appbar"><button class="icon-btn" data-act="exit" aria-label="나가기">' + icon('x', 21) + '</button>' +
@@ -1240,6 +1293,259 @@
     }
   }
 
+  /* ---------------------------------------------------------------- AI 새 40문항 */
+  var AI40_TOTAL = 40, AI40_BATCH = 20, AI40_TRY = 3;
+  var AI40 = { busy: false, got: [], phase: '', done: 0, err: '', cert: '' };
+
+  /* 요약집 텍스트를 프롬프트에 넣을 만큼만 골라낸다(토큰 절약) */
+  function plainText(s) {
+    return String(s == null ? '' : s).replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ')
+      .replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+  }
+  function ai40Summary(c) {
+    var out = '';
+    c.summary.forEach(function (ch) {
+      var body = ch.s.map(function (sec) { return sec.t + ': ' + plainText(sec.h); }).join(' ');
+      out += plainText(ch.t) + ' — ' + body.slice(0, 900) + '\n';
+    });
+    return out.slice(0, 7000);
+  }
+  function ai40Sampling(c) {
+    /* 영역별 문항 수(비중)와 대표 문항 12개를 뽑아 출제 방향을 맞춘다 */
+    var byArea = {}, order = [];
+    c.questions.forEach(function (q) {
+      var a = q.area || '기타';
+      if (!byArea[a]) { byArea[a] = []; order.push(a); }
+      byArea[a].push(q);
+    });
+    var dist = order.map(function (a) { return a + ' ' + byArea[a].length + '문항'; }).join(' / ');
+    var picks = [], step = Math.max(1, Math.floor(c.questions.length / 12));
+    for (var i = 0; i < c.questions.length && picks.length < 12; i += step) picks.push(c.questions[i]);
+    var samples = picks.map(function (q) {
+      return '- [' + (q.area || '') + '] ' + plainText(q.stem).slice(0, 90) + ' / 정답: ' + plainText(q.opts[q.ans]).slice(0, 60);
+    }).join('\n');
+    return { dist: dist, samples: samples };
+  }
+
+  function ai40Prompt(c, from, count) {
+    var sm = ai40Sampling(c);
+    return [
+      '너는 생명보험협회 「' + c.name + '」 자격시험(IBT) 출제위원이다.',
+      '아래 요약과 기존 문항을 참고해, 기존 문항을 베끼지 않은 **완전히 새로운 40문항 세트** 중 ' + from + '번째부터 ' + (from + count - 1) + '번째까지 ' + count + '문항을 만들어라.',
+      '',
+      '[시험 정보] ' + plainText(c.tag) + ' / ' + c.exam.items + '문항 ' + c.exam.minutes + '분 / 합격 ' + c.exam.pass + '점',
+      '[영역 비중] ' + sm.dist,
+      '[기출 스타일 문항 샘플]\n' + sm.samples,
+      '',
+      '[핵심 요약]',
+      ai40Summary(c),
+      '',
+      '규칙:',
+      '1) 문항 유형은 4지선다형과 진위형(O/X)을 8:2 정도로 섞어라.',
+      '2) 4지선다는 보기가 정확히 4개, 정답은 1개. 진위형은 opts를 ["O (그렇다)","X (아니다)"]로 하고 ans는 0(O) 또는 1(X).',
+      '3) **보기 길이 편향을 없애라** — 4개 보기의 글자 수를 서로 비슷하게 맞추고(편차 5자 이내), 정답 보기가 가장 길지 않게 하라. 오답 보기도 정답과 같은 어조·구체성으로 그럴듯하게 써라.',
+      '4) 정답 번호(ans)는 0~3을 고르게 섞어라(각 번호 25% 안팎).',
+      '5) 사실관계는 위 요약과 실제 법령·교재 기준에 맞춰 정확하게. 예금자보호한도는 2025.9.1 시행 1억원이며 변액보험은 약관상 최저보증 보험금·특약만 보호된다.',
+      '6) 해설(exp)은 정답 근거 2~3문장으로 쓴다.',
+      '7) area는 반드시 다음 중 하나로만 쓴다: ' + c.questions.reduce(function (acc, q) { return acc.indexOf(q.area) < 0 ? acc.concat([q.area]) : acc; }, []).join(', '),
+      '8) 같은 세트 안에서 발문·보기가 중복되지 않게 하라.',
+      '9) 출력은 JSON 객체 하나만: {"items":[{"area":"...","stem":"...","opts":["..","..","..",".."],"ans":0,"exp":"..."}]}',
+      '   진위형은 opts에 O/X 두 개만 넣는다.'
+    ].join('\n');
+  }
+
+  function ai40Body(c, from, count) {
+    return {
+      systemInstruction: { parts: [{ text: '당신은 한국 자격시험 출제위원입니다. 요청한 문항 수만큼 새 문제를 JSON으로만 출력합니다.' }] },
+      contents: [{ role: 'user', parts: [{ text: ai40Prompt(c, from, count) }] }],
+      generationConfig: {
+        temperature: 0.9,
+        topP: 0.95,
+        maxOutputTokens: 8192,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: 'OBJECT',
+          properties: {
+            items: {
+              type: 'ARRAY',
+              items: {
+                type: 'OBJECT',
+                properties: {
+                  area: { type: 'STRING' },
+                  stem: { type: 'STRING' },
+                  opts: { type: 'ARRAY', items: { type: 'STRING' } },
+                  ans: { type: 'INTEGER' },
+                  exp: { type: 'STRING' }
+                },
+                required: ['area', 'stem', 'opts', 'ans', 'exp']
+              }
+            }
+          },
+          required: ['items']
+        }
+      }
+    };
+  }
+
+  function ai40Parse(text, allowAreas) {
+    var t = String(text || '').replace(/```json/gi, '').replace(/```/g, '').trim();
+    var s = t.indexOf('{'), e = t.lastIndexOf('}');
+    if (s < 0 || e <= s) throw new Error('AI 응답을 읽지 못했어요');
+    var obj = JSON.parse(t.slice(s, e + 1));
+    var items = obj.items || obj.questions || [];
+    if (!Array.isArray(items)) throw new Error('AI가 문항 목록을 만들지 못했어요');
+    var out = [];
+    items.forEach(function (it) {
+      if (!it) return;
+      var stem = plainText(it.stem || it.question);
+      var opts = (it.opts || it.options || []).map(function (o) { return plainText(o); }).filter(function (o) { return o; });
+      var ans = Number(it.ans != null ? it.ans : it.answer);
+      var exp = plainText(it.exp || it.explanation);
+      var area = plainText(it.area) || 'AI 출제';
+      if (allowAreas && allowAreas.length && allowAreas.indexOf(area) < 0) area = allowAreas[0];
+      if (!stem || !exp) return;
+      if (opts.length === 2 && /^(O|○|맞다|그렇다)/.test(opts[0])) { opts = ['O (그렇다)', 'X (아니다)']; }
+      if (opts.length !== 4) return;
+      if (!(ans >= 0 && ans < opts.length)) return;
+      if (new Set(opts).size !== opts.length) return;
+      out.push({ area: area, stem: stem, opts: opts, ans: ans, exp: exp });
+    });
+    return out;
+  }
+
+  function ai40SetHTML() {
+    var box = document.getElementById('ai40Box');
+    if (!box) return;
+    var pct = Math.min(100, Math.round(AI40.done / AI40_TOTAL * 100));
+    box.innerHTML = '<div class="aiq">' +
+      '<div class="aihd">' + icon('sparkle', 14) + 'AI 새 40문항 · ' + esc(AI40.cert) + '</div>' +
+      '<div class="aibar"><i style="width:' + pct + '%"></i></div>' +
+      '<div class="aiprog"><b>' + AI40.done + '/' + AI40_TOTAL + '</b><span>' + esc(AI40.phase) + '</span></div>' +
+      '<p class="tiny muted">20문항씩 두 번에 나누어 만들어요. 창을 닫아도 생성은 계속되고, 끝나면 바로 풀이가 시작돼요.</p>' +
+      '<div class="row" style="margin-top:12px"><button class="btn ghost" data-close>닫기</button></div>' +
+      '</div>';
+  }
+
+  function openAi40() {
+    var cid = V.cert, c = CERTS[cid];
+    if (!c) return;
+    if (!aiKeyPresent()) {
+      var d0 = openSheet('<h3>Gemini 키가 필요해요</h3>' +
+        '<p>AI 새 40문항은 내 Gemini API 키로 만들어요. Google AI Studio에서 발급한 무료 키를 한 번만 넣으면 이 기기에 저장되고, 설정에서 언제든 바꾸거나 지울 수 있어요.</p>' +
+        '<div class="keyrow"><input id="ai40Key" type="password" autocomplete="off" spellcheck="false" placeholder="AIza... (Gemini API 키)" aria-label="Gemini API 키"></div>' +
+        '<div class="row"><button class="btn ghost" data-close>닫기</button><button class="btn primary" id="ai40KeySave">저장하고 40문항 만들기</button></div>');
+      var save40 = function () {
+        var el = document.getElementById('ai40Key');
+        var v = el ? String(el.value || '').trim() : '';
+        if (!v) { toast('키를 넣어 주세요'); return; }
+        saveAiKey(v);
+        toast('키를 저장했어요');
+        closeSheet();
+        openAi40();
+      };
+      d0.querySelector('#ai40KeySave').addEventListener('click', save40);
+      var inp = document.getElementById('ai40Key');
+      if (inp) inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') save40(); });
+      return;
+    }
+    if (AI40.busy) { openSheet('<div id="ai40Box"></div>'); ai40SetHTML(); return; }
+    var old = ai40Set(cid);
+    var start = function () {
+      AI40 = { busy: true, got: [], phase: '요약을 읽고 첫 20문항을 만드는 중', done: 0, err: '', cert: c.name };
+      openSheet('<div id="ai40Box"></div>');
+      ai40SetHTML();
+      runAi40(cid);
+    };
+    if (old) {
+      var d = openSheet('<h3>AI 새 40문항</h3><p>지난번에 만든 AI ' + old.questions.length + '문항이 있어요. 새로 만들면 지난 AI 세트는 지워지고(학습 기록은 유지) 새 40문항으로 시작해요.</p>' +
+        '<div class="row"><button class="btn ghost" data-close>닫기</button>' +
+        '<button class="btn soft" data-act="ai40resume">지난 AI 문제 풀기</button>' +
+        '<button class="btn primary" id="ai40Go">새로 만들기</button></div>');
+      d.querySelector('#ai40Go').addEventListener('click', function () { closeSheet(); start(); });
+      return;
+    }
+    start();
+  }
+
+  function ai40Batch(c, from, count, tries) {
+    return geminiCall(ai40Body(c, from, count)).then(function (text) {
+      var areas = c.questions.reduce(function (acc, q) { return acc.indexOf(q.area) < 0 ? acc.concat([q.area]) : acc; }, []);
+      var items = ai40Parse(text, areas);
+      if (items.length < Math.min(count, 8)) throw new Error('AI가 문항을 충분히 만들지 못했어요(' + items.length + '개)');
+      return items.slice(0, count);
+    }).catch(function (err) {
+      if (tries > 1 && !(err && err.status)) {
+        return new Promise(function (res) { setTimeout(res, 900); }).then(function () {
+          return ai40Batch(c, from, count, tries - 1);
+        });
+      }
+      if (tries > 1 && err && (err.status === 429 || err.status >= 500)) {
+        return new Promise(function (res) { setTimeout(res, 1600); }).then(function () {
+          return ai40Batch(c, from, count, tries - 1);
+        });
+      }
+      throw err;
+    });
+  }
+
+  function awaitablePause(ms) {
+    return new Promise(function (res) { setTimeout(res, ms || 550); });
+  }
+
+  function runAi40(cid) {
+    var c = CERTS[cid];
+    AI40.done = 0; AI40.got = [];
+    var first = function () {
+      AI40.phase = '1~' + AI40_BATCH + '번 문항 만드는 중';
+      ai40SetHTML();
+      return ai40Batch(c, 1, AI40_BATCH, AI40_TRY).then(function (items) {
+        AI40.got = AI40.got.concat(items);
+        AI40.done = AI40.got.length;
+        AI40.phase = '1차 ' + AI40.done + '문항 완료 · 다음 문항 준비 중';
+        ai40SetHTML();
+      });
+    };
+    var second = function () {
+      var n = AI40_TOTAL - AI40.got.length;
+      AI40.phase = (AI40.got.length + 1) + '~' + AI40_TOTAL + '번 문항 만드는 중';
+      ai40SetHTML();
+      return ai40Batch(c, AI40.got.length + 1, n, AI40_TRY).then(function (items) {
+        AI40.got = AI40.got.concat(items);
+        AI40.done = AI40.got.length;
+        AI40.phase = AI40_TOTAL + '문항 완성 · 풀이 준비 중';
+        ai40SetHTML();
+      });
+    };
+    first().then(second).then(function () {
+      if (AI40.got.length < 20) throw new Error('AI 문항이 너무 적어요(' + AI40.got.length + '개)');
+      var ts = now();
+      var qs = AI40.got.slice(0, AI40_TOTAL).map(function (q, i) {
+        return { id: 'ai40-' + cid + '-' + ts + '-' + (i + 1), area: q.area, stem: q.stem, opts: q.opts, ans: q.ans, exp: q.exp, ai: true };
+      });
+      S.ai40[cid] = { ts: ts, model: aiModel(), questions: qs };
+      registerAi40();
+      save();
+      AI40 = { busy: false, got: [], phase: '', done: qs.length, err: '', cert: c.name };
+      /* 완성 문구를 잠깐 보여 준 뒤 풀이로 넘어간다 */
+      return awaitablePause(550).then(function () {
+        closeSheet();
+        toast('AI 새 ' + qs.length + '문항을 만들었어요');
+        V = { name: 'cert', cert: cid, tab: 'quiz' };
+        startSession(cid, 'ai40', UI.mode === 'exam' ? 'exam' : 'practice', UI.timer);
+      });
+    }).catch(function (err) {
+      AI40.busy = false;
+      AI40.err = err && err.message ? err.message : '알 수 없는 오류';
+      var box = document.getElementById('ai40Box');
+      if (!box) { toast('AI 문항 생성 실패: ' + AI40.err); return; }
+      box.innerHTML = '<div class="aiq"><div class="aihd" style="color:var(--no)">' + icon('alert', 14) + '40문항을 만들지 못했어요</div>' +
+        '<p>' + esc(AI40.err) + '</p>' +
+        '<p class="tiny muted">' + AI40.got.length + '문항까지는 만들어졌어요. 다시 시도해 주세요.</p>' +
+        '<div class="row" style="margin-top:12px"><button class="btn ghost" data-close>닫기</button>' +
+        '<button class="btn primary" data-act="ai40">다시 시도</button></div></div>';
+    });
+  }
+
   function aiTest() {
     var msg = document.getElementById('aiTestMsg');
     if (msg) msg.className = 'aistatus';
@@ -1508,7 +1814,17 @@
       case 'part': {
         var pa = t.getAttribute('data-area') || '';
         if (!pa) break;
-        startSession(V.cert, 'area:' + pa, UI.mode, UI.timer);
+        startSession(V.cert, 'area:' + pa, UI.mode, UI.timer, null, t.getAttribute('data-round') || '');
+        break;
+      }
+
+      case 'ai40':
+        openAi40();
+        break;
+
+      case 'ai40resume': {
+        closeSheet();
+        startSession(V.cert, 'ai40', UI.mode, UI.timer);
         break;
       }
 
