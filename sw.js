@@ -1,5 +1,5 @@
 /* 자격증 7종 학습 PWA — Service Worker (앱 셸 캐싱 · 오프라인 · 버전 갱신) */
-const CACHE = 'cert7-shell-v7';
+const CACHE = 'cert7-shell-v8';
 const ASSETS = [
   './',
   './index.html',

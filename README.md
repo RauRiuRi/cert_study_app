@@ -59,4 +59,4 @@ Chrome에서 접속한 뒤 메뉴 → **홈 화면에 추가**를 누르면 앱�
 - `build/optfix.py` — 보기 길이 편향(errata) 수정 테이블(정답 인덱스·해설 불변, 보기 텍스트만 교체)
 - `build/checkfix.py` — 수정 적용 검증 · 과목별 길이 통계
 - `build/test_pwa.py` · `test_part_v21.py` · `test_new_v2.py` · `test_edges_v2.py` · `test_back.py` · `test_round_fix.py` — Playwright 회귀·검증
-- `manifest.json`, `sw.js`, `icon-192.png`, `icon-512.png` — PWA 구성(현재 캐시 `cert7-shell-v7`, 앱 v2.2)
+- `manifest.json`, `sw.js`, `icon-192.png`, `icon-512.png` — PWA 구성(현재 캐시 `cert7-shell-v8`, 앱 v2.2)
